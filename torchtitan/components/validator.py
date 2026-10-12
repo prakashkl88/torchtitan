@@ -364,6 +364,10 @@ class Validator(BaseValidator):
             # Counted on the host; reduced once after the loop, not per step.
             total_local_valid_tokens = torch.zeros((), dtype=torch.int64)
             num_steps = 0
+            max_num_documents = self.dl_config._get_attention_document_capacity(
+                max_context_length=self.seq_len,
+                num_tokens_per_microbatch=self.num_tokens_per_microbatch,
+            )
 
             # Rewind the retained loader through its checkpoint state, keeping
             # its source, storage clients and reader threads between events.
@@ -416,7 +420,8 @@ class Validator(BaseValidator):
                             input_dict,
                             parallelism_context=parallelism_context,
                             parallelism=self.parallelism,
-                            max_num_documents=self.dl_config.max_num_documents,
+                            max_num_documents=max_num_documents,
+                            max_context_length=self.seq_len,
                         )
                     prepared.append((inputs, labels, kwargs))
                 if evaluate is None:

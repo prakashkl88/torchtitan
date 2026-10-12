@@ -54,6 +54,14 @@ eager pipeline parallelism is described in Section 3.5.
 
 ## 2. MTP Input Handling
 
+Document boundaries come from position resets, not token IDs or a separate
+batch axis. The recipe-owned `ContinuousTextCollator` finalizes
+continuous positions within each context row before MTP counting. Attention,
+RoPE and MTP then share that policy: shifted predictions may cross source-
+document boundaries but never the end of a context row. Labels and padding
+remain source/processor-owned and are not rebuilt by this override. See the data
+README for paired dense-attention/data overrides and fused-MLA composition.
+
 ### 2.1 Main Module Inputs
 
 The main module uses the normal trainer inputs:
