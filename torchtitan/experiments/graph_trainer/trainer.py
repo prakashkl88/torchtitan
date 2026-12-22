@@ -16,7 +16,6 @@ from torchtitan.components.data.types import TrainingMicrobatch
 from torchtitan.config import PrecisionConfig, TORCH_DTYPE_MAP
 from torchtitan.distributed.accelerator_graph import (
     accelerator_graphs_supported,
-    NUM_ACCELERATOR_GRAPH_WARMUP_STEPS,
     wrap_fwd_bwd_with_accelerator_graph,
 )
 from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
@@ -234,7 +233,7 @@ class GraphTrainingEngine(TrainingEngine):
                     for model_part in self.model_parts
                     for parameter in model_part.parameters()
                 ),
-                num_warmup_iterations=NUM_ACCELERATOR_GRAPH_WARMUP_STEPS,
+                num_warmup_iterations=self.config.training.accelerator_graph_warmup_steps,
                 annotation_config=self.config.profiler.maybe_cuda_graph_annotation_config(),
             )
 

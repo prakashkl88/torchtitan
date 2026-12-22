@@ -15,7 +15,6 @@ from torchtitan.config import Configurable
 from torchtitan.distributed import ParallelismContext
 from torchtitan.distributed.accelerator_graph import (
     accelerator_graphs_supported,
-    NUM_ACCELERATOR_GRAPH_WARMUP_STEPS,
     wrap_with_accelerator_graph,
 )
 from torchtitan.tools.utils import device_module, device_type
@@ -120,6 +119,7 @@ class Optim(Configurable):
         parallelism_context: ParallelismContext,
         training_steps: int,
         pp_has_last_stage: bool,
+        accelerator_graph_warmup_steps: int,
         cuda_graph_annotation_config: dict[str, Any] | None = None,
     ) -> None:
         self.config = config
@@ -164,7 +164,7 @@ class Optim(Configurable):
         if enable_accelerator_graph:
             self._run_update = wrap_with_accelerator_graph(
                 self._update,
-                num_warmup_iterations=NUM_ACCELERATOR_GRAPH_WARMUP_STEPS,
+                num_warmup_iterations=accelerator_graph_warmup_steps,
                 name="optimizer",
                 annotation_config=cuda_graph_annotation_config,
             )

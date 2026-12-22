@@ -27,6 +27,7 @@ from torchtitan.components.data.types import (
 )
 from torchtitan.components.optim import GradientClipper, Optim
 from torchtitan.components.validator import Validator
+from torchtitan.config import TrainingConfig
 from torchtitan.distributed.accelerator_graph import wrap_with_accelerator_graph
 from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainingEngine
@@ -710,7 +711,7 @@ def test_training_engine_configures_gradient_accumulation_accelerator_graph(
                 sdc_replayer=None,
                 debug=SimpleNamespace(spmd_typechecking=False),
                 profiler=profiler,
-                training=SimpleNamespace(
+                training=TrainingConfig(
                     accelerator_graph_per_microbatch_group=False,
                     disable_accelerator_graphs=False,
                 ),
@@ -773,7 +774,7 @@ def test_training_engine_replays_one_accelerator_graph_per_microbatch_group() ->
                 sdc_replayer=None,
                 debug=SimpleNamespace(spmd_typechecking=False),
                 profiler=Profiler.Config(),
-                training=SimpleNamespace(
+                training=TrainingConfig(
                     accelerator_graph_per_microbatch_group=True,
                     disable_accelerator_graphs=False,
                 ),
@@ -830,7 +831,7 @@ def test_training_engine_skips_gradient_accumulation_graph_when_unsupported() ->
                 dist_moe_runtime=None,
                 sdc_replayer=None,
                 debug=SimpleNamespace(spmd_typechecking=False),
-                training=SimpleNamespace(
+                training=TrainingConfig(
                     accelerator_graph_per_microbatch_group=False,
                     disable_accelerator_graphs=False,
                     preprocess_microbatch_groups_lazily=False,
@@ -938,7 +939,7 @@ def test_initialize_optim_builds_component() -> None:
             config=SimpleNamespace(
                 optim=optim_config,
                 profiler=Profiler.Config(),
-                training=SimpleNamespace(steps=10),
+                training=TrainingConfig(steps=10),
             ),
             model_parts=[MagicMock()],
             pp_has_last_stage=True,
@@ -954,6 +955,7 @@ def test_initialize_optim_builds_component() -> None:
         parallelism_context=engine.parallelism_context,
         training_steps=10,
         pp_has_last_stage=True,
+        accelerator_graph_warmup_steps=2,
         cuda_graph_annotation_config=None,
     )
     engine.model_cls._register_optimizer_hooks.assert_called_once_with(
@@ -1254,7 +1256,7 @@ def test_engine_prepares_pp_metadata_before_accelerator_graph(
         dist_moe_runtime=None,
         sdc_replayer=None,
         profiler=Profiler.Config(),
-        training=SimpleNamespace(
+        training=TrainingConfig(
             disable_accelerator_graphs=disable_accelerator_graphs,
             accelerator_graph_per_microbatch_group=per_group,
             preprocess_microbatch_groups_lazily=False,
@@ -1558,7 +1560,7 @@ def test_accelerator_graph_accumulation_supports_eager_gradient_reduction() -> N
             config=SimpleNamespace(
                 dist_moe_runtime=None,
                 profiler=Profiler.Config(),
-                training=SimpleNamespace(
+                training=TrainingConfig(
                     accelerator_graph_per_microbatch_group=False,
                     disable_accelerator_graphs=False,
                 ),

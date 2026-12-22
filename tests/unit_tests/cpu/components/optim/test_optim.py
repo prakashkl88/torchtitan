@@ -127,6 +127,7 @@ def test_optim_builds_owned_components(enable_accelerator_graph: bool) -> None:
             parallelism_context=parallelism_context,
             training_steps=10,
             pp_has_last_stage=True,
+            accelerator_graph_warmup_steps=1,
         )
 
     optimizer_config.build.assert_called_once_with(
@@ -146,7 +147,7 @@ def test_optim_builds_owned_components(enable_accelerator_graph: bool) -> None:
     if enable_accelerator_graph:
         wrap.assert_called_once_with(
             optim._update,
-            num_warmup_iterations=2,
+            num_warmup_iterations=1,
             name="optimizer",
             annotation_config=None,
         )
@@ -188,6 +189,7 @@ def test_optim_accelerator_graph_falls_back_for_unsupported_device(
             parallelism_context=parallelism_context,
             training_steps=10,
             pp_has_last_stage=True,
+            accelerator_graph_warmup_steps=2,
         )
 
     optimizer_build.assert_called_once_with(
@@ -221,6 +223,7 @@ def test_optim_builds_configured_grad_clip() -> None:
         parallelism_context=MagicMock(),
         training_steps=10,
         pp_has_last_stage=True,
+        accelerator_graph_warmup_steps=2,
     )
 
     assert isinstance(optim.gradient_clipper, _TestGradientClipper)

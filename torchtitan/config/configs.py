@@ -57,6 +57,8 @@ class TrainingConfig:
             )
         if self.num_tokens_per_train_step != -1 and self.num_tokens_per_train_step <= 0:
             raise ValueError("num_tokens_per_train_step must be -1 or greater than 0.")
+        if self.accelerator_graph_warmup_steps < 1:
+            raise ValueError("accelerator_graph_warmup_steps must be positive.")
 
     steps: int = 10000
     """How many train steps to run"""
@@ -72,6 +74,18 @@ class TrainingConfig:
     looped and split-backward schedule replay. Accelerator graphs are
     independent of ``torch.compile(mode="reduce-overhead")``, which performs its
     own CUDA graph capture.
+    """
+
+    accelerator_graph_warmup_steps: int = 2
+    """
+    Eager calls of each training accelerator graph before it is captured: the
+    forward/backward graph (Trainer and GraphTrainer) and the optimizer graph
+    (``optim.enable_accelerator_graph``). With
+    ``accelerator_graph_per_microbatch_group`` the forward/backward graph counts
+    microbatch groups. At least one eager call is required so lazily allocated
+    state, such as optimizer moments, exists before capture. Validation graphs
+    keep their own single eager call, and when validation is graphed, training
+    capture also waits for it.
     """
 
     accelerator_graph_per_microbatch_group: bool = False

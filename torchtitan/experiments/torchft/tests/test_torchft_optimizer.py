@@ -146,6 +146,7 @@ class TestTorchFTNonFiniteStep(unittest.TestCase):
             parallelism_context=parallelism_context,
             training_steps=10,
             pp_has_last_stage=True,
+            accelerator_graph_warmup_steps=2,
         )
         manager = Mock(spec=["report_error", "should_commit"])
         manager.should_commit.return_value = True

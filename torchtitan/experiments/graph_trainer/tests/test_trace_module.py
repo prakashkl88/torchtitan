@@ -16,6 +16,7 @@ from torch.testing._internal.common_fsdp import FSDPTest
 
 from torchtitan.components.data.types import TokenizedTrainingMicrobatch
 
+from torchtitan.config import TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.experiments.graph_trainer.chunked_loss import (
     ChunkedLossWrapperWithParamGrads,
@@ -195,10 +196,11 @@ class TestGraphGradientAccumulation(unittest.TestCase):
             ),
             profiler=Profiler.Config(),
             sdc_replayer=None,
-            training=SimpleNamespace(
+            training=TrainingConfig(
                 disable_accelerator_graphs=False,
                 num_tokens_per_microbatch_per_dp_rank=1,
                 num_tokens_per_train_step=2,
+                accelerator_graph_warmup_steps=1,
             ),
         )
         engine.parallelism_context = SimpleNamespace(
@@ -235,6 +237,8 @@ class TestGraphGradientAccumulation(unittest.TestCase):
 
         self.assertIs(engine.pp_schedule, graph_runtime)
         wrap_cuda_graph.assert_called_once()
+        # GraphTrainer warms up like the eager engine does.
+        self.assertEqual(wrap_cuda_graph.call_args.kwargs["num_warmup_iterations"], 1)
         self.assertIs(engine._run_forward_backward, wrap_cuda_graph.return_value)
         make_runtime.assert_called_once_with(
             engine.model_parts[0],
