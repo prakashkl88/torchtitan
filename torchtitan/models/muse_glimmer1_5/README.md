@@ -32,3 +32,33 @@ re-measure the recipe's `min_sample_tokens` and `validation_steps` for that data
 python -m torchtitan.rl.train --module torchtitan_recipes.rl.muse_glimmer1_5 \
     --config rl_grpo_muse_glimmer1_5_30b_search_r1
 ```
+
+## DFlash 2 speculative decoding
+
+[`dflash.py`](./dflash.py) is the DFlash 2 draft that ships with Muse Glimmer
+1.5 ([`meta-models/Muse-Glimmer-1.5-30B-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant)).
+Each step it predicts a block of 16 tokens in one forward: the last accepted
+token plus 15 mask tokens, attending bidirectionally, within a sliding window,
+to the target's hidden states (the outputs of 0-based layers 1, 13, 25, 37 and
+49, as K/V) and to the block itself. The target verifies the whole block in one
+forward.
+
+```
+target hidden states --fc--> context K/V (draft KV cache)
+[anchor, mask x 15]  --5 draft layers--> top-16 candidates per slot
+                     --candidate selector walk--> 15 draft tokens
+```
+
+It serves in vLLM through
+[`rl/generator/vllm/model/dflash.py`](../../rl/generator/vllm/model/dflash.py),
+which runs vLLM's DFlash 2 speculator with this draft and TorchTitan's paged
+attention backend. The draft is inference only (no training or weight init),
+TP 1 only, and not yet wired into the RL generator.
+[`scripts/rl/dflash2_benchmark.py`](../../../scripts/rl/dflash2_benchmark.py)
+compares it with no speculation and with vLLM's own draft model:
+
+```bash
+python scripts/rl/dflash2_benchmark.py \
+    --target ./assets/hf/Muse-Glimmer-1.5-30B \
+    --draft ./assets/hf/Muse-Glimmer-1.5-30B-assistant
+```

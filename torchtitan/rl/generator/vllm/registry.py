@@ -249,6 +249,7 @@ def register_to_vllm(
     dist_moe_runtime: DistMoeRuntime.Config | None = None,
     model_state_dict_load_mode: ModelStateDictLoadMode,
     vision_processor: VisionProcessor.Config | None = None,
+    speculative_model: str | None = None,
 ) -> None:
     """Register the TorchTitan model class and the TorchTitan config parser with vLLM.
 
@@ -296,6 +297,9 @@ def register_to_vllm(
             ``VLLMMultimodalModelWrapper`` (keeps the vision encoder), an image
             processor for vLLM's startup, and M-RoPE in the HF config. ``None``: text
             only.
+        speculative_model: The engine's ``speculative_config["model"]``. vLLM parses
+            the draft's config with the target's ``config_format``; this checkpoint
+            is parsed as an HF one instead.
     """
     has_gdn = any(
         isinstance(layer.attention, GDN.Config) for layer in model_config.layers
@@ -310,7 +314,7 @@ def register_to_vllm(
 
     from transformers import PretrainedConfig
     from vllm.model_executor.models.registry import ModelRegistry
-    from vllm.transformers_utils.config import register_config_parser
+    from vllm.transformers_utils.config import HFConfigParser, register_config_parser
     from vllm.transformers_utils.config_parser_base import ConfigParserBase
     from vllm.transformers_utils.model_arch_config_convertor import (
         MODEL_ARCH_CONFIG_CONVERTORS,
@@ -388,6 +392,13 @@ def register_to_vllm(
             code_revision=None,
             **kwargs,
         ):
+            # TODO: drop once vLLM stops giving the draft the target's config_format.
+            if speculative_model is not None and os.path.realpath(
+                model
+            ) == os.path.realpath(speculative_model):
+                return HFConfigParser().parse(
+                    model, trust_remote_code, revision, code_revision, **kwargs
+                )
             config_dict = model_config_to_hf_config_dict(
                 model_config, serves_images=vision_processor is not None
             )

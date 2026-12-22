@@ -107,6 +107,17 @@ class TorchTitanCudaGraphManager(ModelCudaGraphManager):
 class TorchTitanGPUModelRunner(GPUModelRunner):
     """vLLM's V2 runner with FULL decode graphs next to FULL mixed graphs."""
 
+    def load_model(self, *args, **kwargs) -> None:
+        """Load the models, then let a TorchTitan draft that defines
+        ``share_target_modules`` (DFlash 2) take modules from the target: vLLM looks
+        them up by its own module names, which TorchTitan's wrapper doesn't have."""
+        super().load_model(*args, **kwargs)
+        share_target_modules = getattr(
+            getattr(self.speculator, "model", None), "share_target_modules", None
+        )
+        if share_target_modules is not None:
+            share_target_modules(self.model)
+
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig, is_profiling: bool = False, **kwargs
     ) -> None:
