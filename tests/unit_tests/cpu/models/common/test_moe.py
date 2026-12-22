@@ -41,6 +41,7 @@ from torchtitan.models.common.moe import (
     sharding as moe_sharding,
     TokenChoiceTopKRouter,
 )
+from torchtitan.models.common.moe.moe import _SelectedScores
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.kimi_k3.moe import KimiLatentMoE
 from torchtitan.models.muse_spark.moe import MuseSparkMoE
@@ -192,6 +193,50 @@ class TestMoE(unittest.TestCase):
             topk_expert_ids_TK,
             torch.tensor([[0, 1], [2, 3], [0, 1], [2, 3]]),
         )
+
+    def test_round_robin_columns_match_select_experts(self):
+        router = RoundRobinTokenChoiceTopKRouter.Config(
+            num_experts=6,
+            gate=HiMidLoLinear.Config(in_features=4, out_features=6),
+            score_func=Sigmoid.Config(),
+            top_k=4,
+        ).build()
+        scores_TE = torch.rand(5, 6)
+        torch.testing.assert_close(
+            torch.cat(router._select_expert_columns(scores_TE), dim=-1),
+            router._select_experts(scores_TE),
+        )
+
+    def test_selected_scores_matches_gather_normalize_scale(self):
+        # The compiled router region's autograd.Function against the eager ops.
+        torch.manual_seed(0)
+        scores_TE = torch.rand(9, 16, dtype=torch.float64, requires_grad=True)
+        ids_TK = torch.rand(9, 16).topk(4, dim=-1).indices
+        grad_TK = torch.randn(9, 4, dtype=torch.float64)
+        for route_norm in (True, False):
+            # Saved as (K, T) rows and as (T, K), as the router regions do.
+            for saved_ids, saved_ids_are_rows in ((ids_TK.t(), True), (ids_TK, False)):
+                weights_TK = _SelectedScores.apply(
+                    scores_TE,
+                    saved_ids,
+                    saved_ids_are_rows,
+                    route_norm,
+                    1e-20,
+                    2.5,
+                    *ids_TK.split(1, -1),
+                )
+                (grad_TE,) = torch.autograd.grad(weights_TK, scores_TE, grad_TK)
+                expected_TK = scores_TE.gather(-1, ids_TK)
+                if route_norm:
+                    expected_TK = expected_TK / (
+                        expected_TK.sum(-1, keepdim=True) + 1e-20
+                    )
+                expected_TK = expected_TK * 2.5
+                (expected_grad_TE,) = torch.autograd.grad(
+                    expected_TK, scores_TE, grad_TK
+                )
+                torch.testing.assert_close(weights_TK, expected_TK)
+                torch.testing.assert_close(grad_TE, expected_grad_TE)
 
     def test_routed_experts_use_configured_activation(self):
         """Routed experts build and execute their configured binary activation."""

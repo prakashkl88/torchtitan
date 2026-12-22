@@ -117,6 +117,49 @@ class TestDeepSeekV3Router(unittest.TestCase):
             torch.tensor([[0]]),
         )
 
+    def test_select_expert_columns_matches_select_experts(self):
+        # The compiled router region selects with _select_expert_columns; it must
+        # pick the same expert set per row as the reference selection.
+        torch.manual_seed(0)
+        for num_expert_groups, num_limited_groups in ((8, 4), (None, None)):
+            router = DeepSeekV3Router.Config(
+                num_experts=64,
+                gate=HiMidLoLinear.Config(in_features=4, out_features=64),
+                score_func=Sigmoid.Config(),
+                num_expert_groups=num_expert_groups,
+                num_limited_groups=num_limited_groups,
+                top_k=6,
+            ).build()
+            scores_TE = torch.rand(257, 64)
+            expert_bias_E = torch.randn(64) * 0.1
+            columns = router._select_expert_columns(scores_TE, expert_bias_E)
+            self.assertEqual(len(columns), 6)
+            torch.testing.assert_close(
+                torch.cat(columns, dim=-1).sort(dim=-1).values,
+                router._select_experts(scores_TE, expert_bias_E).sort(dim=-1).values,
+                msg=f"groups={num_expert_groups}: expert sets differ",
+            )
+
+    def test_select_expert_columns_counts_repeated_group_maximum_twice(self):
+        # Group 0 holds its maximum twice, so its top-2 sum (1.2) beats group 1's
+        # (0.9 + 0.2); a strict second maximum would score group 0 as 0.6 + 0.1.
+        router = DeepSeekV3Router.Config(
+            num_experts=6,
+            gate=HiMidLoLinear.Config(in_features=4, out_features=6),
+            score_func=Sigmoid.Config(),
+            num_expert_groups=2,
+            num_limited_groups=1,
+            top_k=2,
+        ).build()
+        scores_TE = torch.tensor([[0.6, 0.6, 0.1, 0.9, 0.2, 0.0]])
+        self.assertEqual(
+            torch.cat(router._select_expert_columns(scores_TE), dim=-1).tolist(),
+            [[0, 1]],
+        )
+        self.assertEqual(
+            sorted(router._select_experts(scores_TE).flatten().tolist()), [0, 1]
+        )
+
     def test_model_config_uses_deepseek_v3_router(self):
         config = build_model_config(
             "236B", seq_len=2048, parallelism=ParallelismConfig()

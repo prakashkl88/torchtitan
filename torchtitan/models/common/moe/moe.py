@@ -225,10 +225,309 @@ class RoutedExperts(Module):
         return out_TD
 
 
+def _topk_columns(values_TE: torch.Tensor, top_k: int) -> list[torch.Tensor]:
+    """Return the indices of each row's ``top_k`` largest values as ``[T, 1]`` columns.
+
+    Each round takes the row argmax, which picks the lowest index among ties, and
+    then masks it with ``-inf``. Inductor fuses the rounds into the row kernel
+    that computes ``values_TE`` and into the consumers of each column. It
+    can't fuse reads of per-k slices of one ``[T, K]`` tensor, such as the
+    output of ``torch.topk``, back into that kernel. Every row must hold at least
+    ``top_k`` values above ``-inf``.
+
+    Args:
+        values_TE: Values to rank ``(T, E)``.
+        top_k: Number of indices per row.
+
+    Returns:
+        ``top_k`` int64 index tensors ``(T, 1)``, largest value first.
+    """
+    expert_E = torch.arange(values_TE.shape[-1], device=values_TE.device)
+    ids_T1 = []
+    for k in range(top_k):
+        id_T1 = values_TE.argmax(dim=-1, keepdim=True)
+        ids_T1.append(id_T1)
+        if k + 1 < top_k:
+            values_TE = torch.where(expert_E == id_T1, float("-inf"), values_TE)
+    return ids_T1
+
+
+@spmd.register_local_autograd_function
+class _SelectedScores(torch.autograd.Function):
+    """Gather, normalize and scale the selected scores, with a dense backward.
+
+    The forward reads each selected score with a masked row sum instead of a
+    gather, so Inductor keeps it in the routing row kernel. The backward writes
+    the score gradient as one ``[T, E]`` select chain instead of a scatter into
+    zeros, so Inductor fuses it with the score function's backward.
+    """
+
+    @staticmethod
+    def forward(  # pyrefly: ignore[bad-override]
+        ctx,
+        scores_TE: torch.Tensor,
+        saved_ids: torch.Tensor,
+        saved_ids_are_rows: bool,
+        route_norm: bool,
+        route_norm_epsilon: float,
+        route_scale: float,
+        *ids_T1: torch.Tensor,
+    ) -> torch.Tensor:
+        """Weight the experts in ``ids_T1`` (``K`` columns ``(T, 1)``).
+
+        ``saved_ids`` holds the same IDs for backward, as ``(K, T)`` when
+        ``saved_ids_are_rows`` else ``(T, K)``: the caller saves whichever
+        buffer it already materializes.
+        """
+        expert_E = torch.arange(scores_TE.shape[-1], device=scores_TE.device)
+        selected_T1 = [
+            torch.where(expert_E == id_T1, scores_TE, 0.0).sum(dim=-1, keepdim=True)
+            for id_T1 in ids_T1
+        ]
+        denominator_T1 = torch.ones_like(selected_T1[0])
+        if route_norm:
+            denominator_T1 = selected_T1[0]
+            for score_T1 in selected_T1[1:]:
+                denominator_T1 = denominator_T1 + score_T1
+            denominator_T1 = denominator_T1 + route_norm_epsilon
+        ctx.route_norm = route_norm
+        ctx.route_scale = route_scale
+        ctx.num_experts = scores_TE.shape[-1]
+        ctx.saved_ids_are_rows = saved_ids_are_rows
+        ctx.save_for_backward(denominator_T1, saved_ids, *selected_T1)
+        return torch.cat(
+            [score_T1 / denominator_T1 * route_scale for score_T1 in selected_T1],
+            dim=-1,
+        )
+
+    @staticmethod
+    def backward(  # pyrefly: ignore[bad-override]
+        ctx, grad_TK: torch.Tensor
+    ) -> tuple[torch.Tensor | None, ...]:
+        denominator_T1, saved_ids, *selected_T1 = ctx.saved_tensors
+        top_k = len(selected_T1)
+        ids_T1 = (
+            [id_T.unsqueeze(-1) for id_T in saved_ids]
+            if ctx.saved_ids_are_rows
+            else saved_ids.split(1, dim=-1)
+        )
+        scaled_T1 = [grad_TK[:, k : k + 1] * ctx.route_scale for k in range(top_k)]
+        # d(s_k / D) / ds_j = [j == k] / D - s_k / D^2: every selected score also
+        # receives the normalizer term.
+        normalizer_T1 = torch.zeros_like(denominator_T1)
+        if ctx.route_norm:
+            for grad_T1, score_T1 in zip(scaled_T1, selected_T1):
+                normalizer_T1 = normalizer_T1 - grad_T1 * (
+                    score_T1 / denominator_T1 / denominator_T1
+                )
+        expert_E = torch.arange(ctx.num_experts, device=grad_TK.device)
+        grad_scores_TE = torch.zeros(
+            grad_TK.shape[0],
+            ctx.num_experts,
+            device=grad_TK.device,
+            dtype=grad_TK.dtype,
+        )
+        for id_T1, grad_T1 in zip(ids_T1, scaled_T1):
+            grad_scores_TE = torch.where(
+                expert_E == id_T1,
+                grad_T1 / denominator_T1 + normalizer_T1,
+                grad_scores_TE,
+            )
+        return (grad_scores_TE, None, None, None, None, None, *(None,) * top_k)
+
+
+# Inductor options for both router regions. The realize thresholds keep long
+# pointwise chains (the group ranking, the backward's per-row coefficients) inline
+# in their consumers; with the defaults Inductor realizes them and splits the
+# kernels. prefer_nd_tiling tiles the backward as rows x E, so the per-row
+# coefficients are computed once per row instead of per element. The extra
+# autotune config (one row, one warp) is the fastest tile for that backward and is
+# missing from Inductor's default 2D pointwise candidates. The kernels take a few
+# microseconds, so autotuning times 16 unrolled CUDA graph replays: eager timing
+# mostly measures launch overhead and picks configs at random across processes
+# (the round-robin row kernel took 4.7 or 8.0 us; with one replay the backward
+# still flipped between the extra tile and 32x32).
+_ROUTER_COMPILE_OPTIONS = {
+    "autotune_cudagraph_benchmarking": True,
+    "autotune_cudagraph_benchmarking_iters": 16,
+    "triton.prefer_nd_tiling": True,
+    "triton.extra_kernel_configs": {
+        "version": 1,
+        "rules": [
+            {
+                "kind": "POINTWISE",
+                "ndim": 2,
+                "configs": [{"block": {"x": 256, "y": 1}, "num_warps": 1}],
+            }
+        ],
+    },
+    "realize_reads_threshold": 64,
+    "realize_acc_reads_threshold": 64,
+    "realize_opcount_threshold": 1024,
+}
+
+
+@local_compile(
+    "router",
+    is_batch_invariant=False,
+    is_bitwise=False,
+    options=_ROUTER_COMPILE_OPTIONS,
+)
+def _routing_decision(
+    router: TokenChoiceTopKRouter,
+    gate_TE: torch.Tensor,
+    expert_bias_E: torch.Tensor | None,
+    padding_mask_T: torch.Tensor | None,
+    router_kwargs: dict[str, object],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select experts from the gate output (score-dependent selection only).
+
+    The caller retains this region under activation checkpointing, so replay
+    reuses the selection; its IDs are the only routing tensors kept. It saves
+    nothing for backward: selection has no gradient. Compiled, it is one row
+    kernel.
+
+    Args:
+        router: The router whose configuration and selection to use.
+        gate_TE: Gate projection output ``(T, E)``.
+        expert_bias_E: Optional load-balancing bias ``(E,)``.
+        padding_mask_T: Optional boolean ``(T,)`` mask, true for padding.
+        router_kwargs: Extra selection arguments, such as DeepSeek V4's token IDs.
+
+    Returns:
+        Expert IDs ``(T, K)``, and the same IDs as ``(K, T)`` for
+        ``_routing_weights``. Eager, the second is a transposed view. Compiled,
+        it is a second buffer written by the row kernel: the weights region's
+        row reduction must read each choice contiguously, since strided ``(T, K)``
+        loads make Inductor generate a looped reduction there (~3 us slower).
+    """
+    scores_TE = router.score_func(gate_TE.detach())
+    if not torch.compiler.is_compiling():
+        topk_expert_ids_TK = router._select_experts(
+            scores_TE, expert_bias_E, padding_mask_T=padding_mask_T, **router_kwargs
+        )
+        return topk_expert_ids_TK, topk_expert_ids_TK.t()
+    ids_T1 = router._select_expert_columns(
+        scores_TE, expert_bias_E, padding_mask_T=padding_mask_T, **router_kwargs
+    )
+    return torch.cat(ids_T1, dim=-1), torch.cat([id_T1.view(1, -1) for id_T1 in ids_T1])
+
+
+@local_compile(
+    "router",
+    is_batch_invariant=False,
+    is_bitwise=False,
+    options=_ROUTER_COMPILE_OPTIONS,
+)
+def _routing_weights(
+    router: TokenChoiceTopKRouter,
+    gate_TE: torch.Tensor,
+    topk_expert_ids_TK: torch.Tensor | None,
+    topk_expert_ids_KT: torch.Tensor | None,
+    padding_mask_T: torch.Tensor | None,
+    tokens_per_expert_E: torch.Tensor | None,
+    router_kwargs: dict[str, object],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Score and weight the selected experts, build the routing maps, count tokens.
+
+    Bare from ``torch_remat``'s view: checkpoint replay recomputes it from the
+    gate output and the retained IDs, and the caller passes no count buffer then.
+    Index-only selection (``router._selection_is_index_only``) has nothing to
+    retain, so it runs here instead of in ``_routing_decision``. Compiled, it is
+    one forward row kernel plus the token-count column reduction, and one
+    backward kernel.
+
+    Args:
+        router: The router whose selection, score function and normalization to use.
+        gate_TE: Gate projection output ``(T, E)``.
+        topk_expert_ids_TK: Expert IDs ``(T, K)`` from ``_routing_decision``, or
+            None for index-only selection.
+        topk_expert_ids_KT: The same IDs as ``(K, T)``, or None for index-only
+            selection.
+        padding_mask_T: Optional boolean ``(T,)`` mask, true for padding.
+        tokens_per_expert_E: Buffer that accumulates this call's non-padding
+            token counts per expert, or None to skip counting.
+        router_kwargs: Extra selection arguments for index-only selection.
+
+    Returns:
+        Routing weights ``(T, K)``, expert IDs ``(T, K)``, routing map ``(T, E)``,
+        scores ``(T, E)`` and the routing map without padding rows ``(T, E)``,
+        which the token count and the load-balancing statistics share.
+    """
+    scores_TE = router.score_func(gate_TE)
+    if torch.compiler.is_compiling():
+        if topk_expert_ids_KT is None:
+            # The position-only columns stay index expressions in the row kernel,
+            # which also writes the (T, K) IDs for dispatch and backward.
+            ids_T1 = router._select_expert_columns(
+                scores_TE.detach(), None, padding_mask_T=padding_mask_T, **router_kwargs
+            )
+            topk_expert_ids_TK = torch.cat(ids_T1, dim=-1)
+            saved_ids, saved_ids_are_rows = topk_expert_ids_TK, False
+        else:
+            assert topk_expert_ids_TK is not None, "both ID layouts or neither"
+            ids_T1 = [id_T.unsqueeze(-1) for id_T in topk_expert_ids_KT]
+            saved_ids, saved_ids_are_rows = topk_expert_ids_KT, True
+        topk_scores_TK = _SelectedScores.apply(
+            scores_TE,
+            saved_ids,
+            saved_ids_are_rows,
+            router.route_norm,
+            router.route_norm_epsilon,
+            router.route_scale,
+            *ids_T1,
+        )
+        # A comparison chain rather than a scatter, so it stays in the row kernel.
+        expert_E = torch.arange(router.num_experts, device=scores_TE.device)
+        routing_map_TE = expert_E == ids_T1[0]
+        for id_T1 in ids_T1[1:]:
+            routing_map_TE = routing_map_TE | (expert_E == id_T1)
+    else:
+        if topk_expert_ids_TK is None:
+            topk_expert_ids_TK = router._select_experts(
+                scores_TE.detach(), None, padding_mask_T=padding_mask_T, **router_kwargs
+            )
+        # The expert bias is only used for routing. The gating value is
+        # still derived from the original scores.
+        topk_scores_TK = scores_TE.gather(dim=-1, index=topk_expert_ids_TK)
+        if router.route_norm:
+            denominator_T1 = (
+                topk_scores_TK.sum(dim=-1, keepdim=True) + router.route_norm_epsilon
+            )
+            topk_scores_TK = topk_scores_TK / denominator_T1
+        topk_scores_TK = topk_scores_TK * router.route_scale
+        # Under TP/SP the router outputs are sharded on the token dimension;
+        # scatter_ writes along the replicated expert dimension and therefore
+        # needs no redistribution.
+        routing_map_TE = torch.zeros_like(scores_TE, dtype=torch.bool).scatter_(
+            -1, topk_expert_ids_TK, True
+        )
+    counted_map_TE = (
+        routing_map_TE
+        if padding_mask_T is None
+        else routing_map_TE & ~padding_mask_T.unsqueeze(-1)
+    )
+    if tokens_per_expert_E is not None:
+        with torch.no_grad():
+            tokens_per_expert_E.add_(counted_map_TE.sum(dim=0))
+    return (
+        topk_scores_TK,
+        topk_expert_ids_TK,
+        routing_map_TE,
+        scores_TE,
+        counted_map_TE,
+    )
+
+
 class TokenChoiceTopKRouter(Module):
     """This class implements token-choice routing. In token-choice top-K routing, each token is
     routed to top K experts based on the router scores.
     """
+
+    _selection_is_index_only: bool = False
+    """Whether selection depends only on token positions, not on scores. Such
+    selection is recomputed with the routing weights instead of retained, so it
+    must be deterministic and free of side effects."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(Module.Config):
@@ -286,6 +585,24 @@ class TokenChoiceTopKRouter(Module):
             scores_for_choice_TE, k=self.top_k, dim=-1, sorted=False
         ).indices
 
+    def _select_expert_columns(
+        self,
+        scores_TE: torch.Tensor,
+        expert_bias_E: torch.Tensor | None = None,
+        **router_kwargs,
+    ) -> list[torch.Tensor]:
+        """Select experts as ``top_k`` ``[T, 1]`` columns in the compiled router region.
+
+        Runs ``_select_experts``, so every subclass selects correctly. Subclasses
+        whose selection Inductor can fuse into the routing row kernel override it
+        with a row-local form built on ``_topk_columns``.
+        """
+        return list(
+            self._select_experts(scores_TE, expert_bias_E, **router_kwargs).split(
+                1, dim=-1
+            )
+        )
+
     def forward(
         self,
         x_TD: torch.Tensor,
@@ -308,9 +625,8 @@ class TokenChoiceTopKRouter(Module):
         """
         # HiMidLoLinear returns FP32, so configured scoring runs in FP32.
         gate_TE = self.gate(x_TD)
-        # The scoring function reads the router gate projection output with bare ops.
+        # Both routing regions read the router gate projection output.
         remat.recompute_needs_tensor(gate_TE)
-        scores_TE = self.score_func(gate_TE)
 
         if padding_mask_T is not None:
             if padding_mask_T.dtype != torch.bool:
@@ -318,66 +634,56 @@ class TokenChoiceTopKRouter(Module):
                     "padding_mask_T must have dtype bool, "
                     f"got {padding_mask_T.dtype}."
                 )
-            if padding_mask_T.shape != scores_TE.shape[:-1]:
+            if padding_mask_T.shape != gate_TE.shape[:-1]:
                 raise ValueError(
                     "padding_mask_T must have shape matching the routing-map "
-                    f"token axis, got {tuple(padding_mask_T.shape)} for scores "
-                    f"{tuple(scores_TE.shape)}."
+                    f"token axis, got {tuple(padding_mask_T.shape)} for gate "
+                    f"output {tuple(gate_TE.shape)}."
                 )
 
-        topk_expert_ids_TK = remat.region(
-            self._select_experts,
-            "routing_decision",
-            recompute=False,
-        )(
-            scores_TE,
-            expert_bias_E,
-            padding_mask_T=padding_mask_T,
-            **router_kwargs,
-        )
-        remat.recompute_needs_tensor(topk_expert_ids_TK)
-        # The expert bias is only used for routing. The gating value is
-        # still derived from the original scores.
-        topk_scores_TK = scores_TE.gather(dim=-1, index=topk_expert_ids_TK)
-
-        if self.route_norm:
-            denominator_T1 = (
-                topk_scores_TK.sum(dim=-1, keepdim=True) + self.route_norm_epsilon
-            )
-            topk_scores_TK = topk_scores_TK / denominator_T1
-        topk_scores_TK = topk_scores_TK * self.route_scale
-
-        # Build a one-hot boolean routing map (T, E) marking the experts each
-        # token is routed to. Under TP/SP the router outputs are sharded on the
-        # token dimension; scatter_ writes along the replicated expert
-        # dimension and therefore needs no redistribution.
-        routing_map_TE = torch.zeros_like(scores_TE, dtype=torch.bool).scatter_(
-            -1,
+        # Only a score-dependent routing decision is retained: checkpoint replay
+        # reuses the selected IDs, and recomputes the scores, weights and maps
+        # from the gate output (index-only selection too). The token count skips
+        # replay.
+        topk_expert_ids_TK = topk_expert_ids_KT = None
+        if not self._selection_is_index_only:
+            topk_expert_ids_TK, topk_expert_ids_KT = remat.region(
+                _routing_decision,
+                "routing_decision",
+                recompute=False,
+            )(self, gate_TE, expert_bias_E, padding_mask_T, router_kwargs)
+            remat.recompute_needs_tensor(topk_expert_ids_TK, topk_expert_ids_KT)
+        (
+            topk_scores_TK,
             topk_expert_ids_TK,
-            True,
+            routing_map_TE,
+            scores_TE,
+            counted_map_TE,
+        ) = _routing_weights(
+            self,
+            gate_TE,
+            topk_expert_ids_TK,
+            topk_expert_ids_KT,
+            padding_mask_T,
+            (
+                self.tokens_per_expert_E
+                if self.training and not remat.is_recomputing()
+                else None
+            ),
+            router_kwargs,
         )
-        # Keep the full routing map for dispatch, and build the masked view once
-        # for all load-balancing statistics. The auxiliary-loss gradient is
-        # injected into topk_scores_TK on backward; see ``AuxLoss.inject``.
-        if self.training:
-            masked_routing_map_TE = (
-                routing_map_TE
-                if padding_mask_T is None
-                else routing_map_TE & ~padding_mask_T.unsqueeze(-1)
+        # The auxiliary-loss gradient is injected into topk_scores_TK on
+        # backward; see ``AuxLoss.inject``.
+        if self.training and self.aux_loss is not None:
+            if aux_loss_denominator is None:
+                raise ValueError("An auxiliary-loss denominator is required.")
+            topk_scores_TK = self.aux_loss(
+                scores_TE,
+                counted_map_TE,
+                carrier=topk_scores_TK,
+                padding_mask_T=padding_mask_T,
+                denominator=aux_loss_denominator,
             )
-            if not remat.is_recomputing():
-                with torch.no_grad():
-                    self.tokens_per_expert_E.add_(masked_routing_map_TE.sum(dim=0))
-            if self.aux_loss is not None:
-                if aux_loss_denominator is None:
-                    raise ValueError("An auxiliary-loss denominator is required.")
-                topk_scores_TK = self.aux_loss(
-                    scores_TE,
-                    masked_routing_map_TE,
-                    carrier=topk_scores_TK,
-                    padding_mask_T=padding_mask_T,
-                    denominator=aux_loss_denominator,
-                )
         return (
             topk_scores_TK,
             topk_expert_ids_TK,
@@ -387,6 +693,8 @@ class TokenChoiceTopKRouter(Module):
 
 class RoundRobinTokenChoiceTopKRouter(TokenChoiceTopKRouter):
     """Route token-expert assignments round-robin with exact balance."""
+
+    _selection_is_index_only = True
 
     @dataclass(kw_only=True, slots=True)
     class Config(TokenChoiceTopKRouter.Config):
@@ -408,6 +716,20 @@ class RoundRobinTokenChoiceTopKRouter(TokenChoiceTopKRouter):
             ).reshape(num_tokens, self.top_k)
             % self.num_experts
         )
+
+    def _select_expert_columns(
+        self,
+        scores_TE: torch.Tensor,
+        expert_bias_E: torch.Tensor | None = None,
+        **router_kwargs,
+    ) -> list[torch.Tensor]:
+        del expert_bias_E, router_kwargs
+        token_T1 = torch.arange(scores_TE.shape[0], device=scores_TE.device).unsqueeze(
+            -1
+        )
+        return [
+            (token_T1 * self.top_k + k) % self.num_experts for k in range(self.top_k)
+        ]
 
 
 class QuantileBalancedTopKRouter(TokenChoiceTopKRouter):

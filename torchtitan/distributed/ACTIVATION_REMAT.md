@@ -338,4 +338,7 @@ ActivationRematConfig(
 
 Without EP, local dispatch and the same FP32 weighted sum run outside
 the saved regions. Checkpoint replay recomputes them. Routing decisions
-are retained separately to keep expert selection identical during replay.
+are retained separately to keep expert selection identical during replay;
+replay recomputes the routing scores, weights and maps from them. With the
+`router` local-compile region enabled, the retained decision also keeps a
+`(K, T)` copy of the expert IDs, which the compiled weights kernel reads.
