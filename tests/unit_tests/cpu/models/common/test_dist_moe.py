@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import re
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any, cast, Literal
@@ -46,7 +47,7 @@ from torchtitan.models.common.dist_moe import (
 )
 from torchtitan.models.common.dist_moe.runtime import _DistMoeForwardContext
 from torchtitan.models.common.linear import Linear
-from torchtitan.models.common.moe import RoutedExperts
+from torchtitan.models.common.moe import MicrobatchWiseLoadBalanceLoss, RoutedExperts
 from torchtitan.models.common.moe.sharding import replicated_param_placement_sparse
 from torchtitan.models.common.moe.token_dispatcher import HybridEPTokenDispatcher
 from torchtitan.quantization._fsdp_tensor import _ShardedFSDPTensor
@@ -1048,7 +1049,8 @@ def test_eager_dist_moe_recipe_supports_accelerator_graphs_with_pipeline_paralle
     [
         (eager_test_recipes.deepseek_v3_debugmodel_dist_moe_mxfp8, 5, 1.0, 512),
         (eager_test_recipes.deepseek_v3_16b_dist_moe_mxfp8, 26, 4.0, 512),
-        (eager_production_recipes.deepseek_v3_671b_dist_moe_mxfp8, 58, 4.0, 32),
+        # 58 routed decoder layers and the MTP layer.
+        (eager_production_recipes.deepseek_v3_671b_dist_moe_mxfp8, 59, 4.0, 32),
     ],
 )
 def test_dist_moe_mxfp8_recipes_quantize_dense_linears_and_lm_head(
@@ -1091,22 +1093,15 @@ def test_dist_moe_mxfp8_recipes_quantize_dense_linears_and_lm_head(
     assert config.dataloader.max_num_documents == max_documents
 
 
-@pytest.mark.parametrize(
-    "factory,dp_degree,num_microbatches",
-    [
-        (eager_production_recipes.deepseek_v3_671b_dist_moe_bf16, 128, 120),
-        (eager_production_recipes.deepseek_v3_671b_dist_moe_mxfp8, 64, 240),
-    ],
-)
-def test_dist_moe_671b_recipe_topology(factory, dp_degree, num_microbatches) -> None:
-    """The verified recipes encode their exact PP/VPP/DP/EP batch contract."""
-    config = factory()
+def test_dist_moe_671b_bf16_recipe_topology() -> None:
+    """The verified BF16 recipe encodes its exact PP/VPP/DP/EP batch contract."""
+    config = eager_production_recipes.deepseek_v3_671b_dist_moe_bf16()
 
     assert config.parallelism.pipeline_parallel_degree == 4
     assert config.parallelism.pipeline_parallel_layers_per_stage == 4
-    assert config.parallelism.data_parallel_shard_degree == dp_degree
+    assert config.parallelism.data_parallel_shard_degree == 128
     assert config.parallelism.expert_parallel_degree == 64
-    assert config.parallelism.num_pp_microbatches == num_microbatches
+    assert config.parallelism.num_pp_microbatches == 120
     assert config.model.max_context_length == 4096
     assert config.training.num_tokens_per_microbatch_per_dp_rank == 4096
     assert config.training.num_tokens_per_train_step % 4096 == 0
@@ -1123,3 +1118,180 @@ def test_dist_moe_671b_recipe_topology(factory, dp_degree, num_microbatches) -> 
     (optimizer_config,) = config.optim.optimizer.optimizers
     assert isinstance(optimizer_config, AdamW.Config)
     assert optimizer_config.moment_dtype == "bfloat16"
+
+
+@pytest.mark.parametrize("num_mtp_layers", [1, 0])
+def test_dist_moe_671b_mxfp8_recipe_shares_mlperf_pp4_contract(
+    num_mtp_layers, monkeypatch
+) -> None:
+    """The verified MXFP8 recipe trains the learned-routing PP4 MLPerf model,
+    parallelism, objective, optimizer and runtime on generic data. Without MTP
+    it drops only the MTP layer, its stage modules, objective and clipper."""
+    from torchtitan.components.data import IndexedJsonlSource
+    from torchtitan.components.optim import GradientClipper
+    from torchtitan.quantization import MXFP8Linear
+
+    if MXFP8Linear is None:
+        pytest.skip("torchao MXFP8Linear is unavailable")
+    monkeypatch.setattr(quantization_transform, "has_cuda_capability", lambda *_: True)
+    monkeypatch.setattr(
+        "torchao.prototype.moe_training.kernels.mxfp8.cute_utils."
+        "_missing_cutedsl_runtime_packages",
+        list,
+    )
+
+    def model_repr(model_config) -> str:
+        # Separate builds hold distinct partials and closures with equal values.
+        return re.sub(r" at 0x[0-9a-f]+", "", repr(model_config))
+
+    source = IndexedJsonlSource.Config(patterns=("/unused/config-only.jsonl",))
+    mlperf = eager_production_recipes.deepseek_v3_671b_mtp1_pp4_mlperf(
+        training_source=source,
+        validation_source=source,
+        hf_assets_path="/unused/assets",
+    )
+    config = eager_production_recipes.deepseek_v3_671b_dist_moe_mxfp8(
+        num_mtp_layers=num_mtp_layers
+    )
+
+    # Shared contract.
+    assert config.optim.optimizer == mlperf.optim.optimizer
+    assert config.optim.lr_scheduler == mlperf.optim.lr_scheduler
+    assert config.optim.enable_accelerator_graph
+    assert not config.training.disable_accelerator_graphs
+    assert config.training.num_tokens_per_microbatch_per_dp_rank == 4096
+    assert config.training.num_tokens_per_train_step == 15360 * 4096
+    assert config.precision == mlperf.precision
+    assert config.activation_remat is None
+    assert config.dist_moe_runtime == mlperf.dist_moe_runtime
+    # Generic data, attention and run settings.
+    assert config.dataloader.max_num_documents == 32
+    assert config.dataloader.num_mtp_layers == num_mtp_layers
+    assert config.validator is None and config.checkpointer is None
+    assert config.override.imports == [
+        "torchtitan_recipes.overrides.fused_mla.fused_mla",
+        "torchtitan_recipes.overrides.fused_swiglu.fused_swiglu",
+    ]
+    if num_mtp_layers:
+        assert config.parallelism == mlperf.parallelism
+        assert model_repr(config.model) == model_repr(mlperf.model)
+        assert config.loss == mlperf.loss
+        assert config.optim.gradient_clipper == mlperf.optim.gradient_clipper
+        return
+    parts = config.parallelism.pipeline_parallel_module_fqns_per_model_part
+    mlperf_parts = mlperf.parallelism.pipeline_parallel_module_fqns_per_model_part
+    assert parts[:-1] == mlperf_parts[:-1]
+    assert parts[-1] == ["layers.60", "norm", "lm_head"]
+    assert replace(
+        config.parallelism, pipeline_parallel_module_fqns_per_model_part=None
+    ) == replace(mlperf.parallelism, pipeline_parallel_module_fqns_per_model_part=None)
+    assert not config.model.mtp_layers
+    assert model_repr(config.model.layers) == model_repr(mlperf.model.layers)
+    assert model_repr(config.model.lm_head) == model_repr(mlperf.model.lm_head)
+    assert type(config.loss) is CrossEntropyLoss.Config
+    assert type(config.optim.gradient_clipper) is GradientClipper.Config
+
+
+@pytest.mark.parametrize("balanced_routing", [False, True])
+@pytest.mark.parametrize("pp_degree", [2, 4])
+def test_dsv3_671b_mtp1_mlperf_recipe_contract(
+    pp_degree, balanced_routing, monkeypatch
+) -> None:
+    """The four MLPerf recipes share one objective and data contract; only the
+    pipeline degree, routing policy and Dist-MoE capacity differ."""
+    from torchtitan.components.data import IndexedJsonlSource
+    from torchtitan.config import apply_overrides
+    from torchtitan.models.common.moe import MoE, RoundRobinTokenChoiceTopKRouter
+    from torchtitan.models.common.mtp import MTPGradientClipper, MTPLossWrapper
+    from torchtitan.models.deepseek_v3.moe import DeepSeekV3Router
+    from torchtitan.quantization import MXFP8Linear
+    from torchtitan_recipes.overrides.dense_causal_sdpa import DenseCausalBf16SDPA
+
+    if MXFP8Linear is None:
+        pytest.skip("torchao MXFP8Linear is unavailable")
+    monkeypatch.setattr(quantization_transform, "has_cuda_capability", lambda *_: True)
+    monkeypatch.setattr(
+        "torchao.prototype.moe_training.kernels.mxfp8.cute_utils."
+        "_missing_cutedsl_runtime_packages",
+        list,
+    )
+    source = IndexedJsonlSource.Config(patterns=("/unused/config-only.jsonl",))
+    name = f"deepseek_v3_671b_mtp1_pp{pp_degree}_mlperf" + (
+        "_balanced_routing" if balanced_routing else ""
+    )
+    config = getattr(eager_production_recipes, name)(
+        training_source=source,
+        validation_source=source,
+        hf_assets_path="/unused/assets",
+    )
+
+    dp_degree = 256 // pp_degree
+    parallelism = config.parallelism
+    assert parallelism.pipeline_parallel_degree * dp_degree == 256
+    assert parallelism.data_parallel_shard_degree == dp_degree
+    assert parallelism.expert_parallel_degree == 64
+    assert parallelism.num_pp_microbatches == 15360 // dp_degree
+    parts = parallelism.pipeline_parallel_module_fqns_per_model_part
+    assert len(parts) == 16
+    assert [fqn for part in parts for fqn in part if fqn.startswith("layers.")] == [
+        f"layers.{i}" for i in range(61)
+    ]
+    assert parts[0][0] == "tok_embeddings"
+    assert parts[-1][1:] == ["norm", "lm_head", "mtp_layers.0", "tok_embeddings"]
+    assert config.training.num_tokens_per_train_step == 15360 * 4096
+    assert config.training.accelerator_graph_warmup_steps == 1
+    assert not config.training.disable_accelerator_graphs
+    assert config.validator.freq == config.validator.steps == 1
+    assert config.validator.num_tokens_per_step == 1024 * 4096
+    for loader in (config.dataloader, config.validator.dataloader):
+        assert not loader.shuffle and loader.map_dataset_dp_sharding == "strided"
+        assert loader.max_num_documents == 1
+    assert isinstance(config.loss, MTPLossWrapper.Config)
+    assert config.loss.mtp_scale == 0.1
+    assert isinstance(config.optim.gradient_clipper, MTPGradientClipper.Config)
+    assert config.optim.enable_accelerator_graph
+    assert [
+        optimizer.weight_decay for optimizer in config.optim.optimizer.optimizers
+    ] == [
+        0.0,
+        0.033,
+    ]
+    scheduler = config.optim.lr_scheduler
+    assert scheduler.warmup_steps == 4 and scheduler.warmup_start_factor == 0.0
+    assert scheduler.total_steps == 11996
+    runtime = config.dist_moe_runtime
+    assert runtime.scratch_capacity_factor == (1.0 if balanced_routing else 4.0)
+    assert runtime.activation_slot_capacity_factor == (1.0 if balanced_routing else 1.5)
+    assert runtime.vmm_capacity_factor is None
+
+    regions = config.model.local_compile.regions
+    assert {"router", "moe_aux_loss", "loss"} <= set(regions)
+    moes = list(config.model.traverse(MoE.Config))
+    assert len(moes) == 59  # 58 routed decoder layers and the MTP layer
+    expected_router = (
+        RoundRobinTokenChoiceTopKRouter if balanced_routing else DeepSeekV3Router
+    )
+    for fqn, moe, _, _ in moes:
+        assert type(moe.router) is expected_router.Config, fqn
+        assert moe.load_balance_coeff == 1e-3, fqn
+        assert type(moe.router.aux_loss) is MicrobatchWiseLoadBalanceLoss.Config, fqn
+        assert moe.router.aux_loss.coeff == 0.01 and moe.router.aux_loss.top_k == 8
+        assert isinstance(moe.routed_experts, DistMoeRoutedExperts.Config), fqn
+    mxfp8_kv_b = [
+        fqn
+        for fqn, linear, _, _ in config.model.traverse(MXFP8Linear.Config)
+        if fqn.endswith("wkv_b")
+        and linear.input_activation_format_for_backward == "mxfp8"
+    ]
+    assert len(mxfp8_kv_b) == 62  # 61 decoder layers and the MTP layer
+    assert isinstance(config.model.lm_head, MXFP8Linear.Config)
+    eh_proj = config.model.mtp_layers[0].eh_proj
+    assert isinstance(eh_proj, MXFP8Linear.Config)
+    assert eh_proj.input_activation_format_for_backward == "mxfp8"
+
+    apply_overrides(config.override, config)
+    inner_attentions = [
+        layer.attention.inner_attention.inner_attention
+        for layer in (*config.model.layers, *config.model.mtp_layers)
+    ]
+    assert all(isinstance(a, DenseCausalBf16SDPA.Config) for a in inner_attentions)

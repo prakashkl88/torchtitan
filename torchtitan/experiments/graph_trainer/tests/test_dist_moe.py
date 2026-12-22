@@ -442,3 +442,25 @@ def test_mxfp8_recipes_quantize_experts_dense_linears_and_lm_head(
         isinstance(entry[1], MXFP8DistMoeRoutedExperts.Config) for entry in experts
     )
     assert "lm_head" in linears
+
+
+def test_671b_mxfp8_recipe_drops_mtp_and_optimizer_graphs(monkeypatch) -> None:
+    """GraphTrainer runs the eager PP4 MXFP8 recipe without MTP (GraphPP has no
+    MTP stages) and without the optimizer accelerator graph it rejects."""
+    pytest.importorskip("dist_moe")
+    from torchtitan.components.loss import CrossEntropyLoss
+    from torchtitan.quantization import MXFP8Linear
+
+    if MXFP8Linear is None:
+        pytest.skip("torchao MXFP8Linear is unavailable")
+    monkeypatch.setattr(quantization_transform, "has_cuda_capability", lambda *_: True)
+    config = production_recipes.graph_trainer_deepseek_v3_671b_dist_moe_mxfp8()
+
+    assert not config.model.mtp_layers
+    assert config.dataloader.num_mtp_layers == 0
+    assert type(config.loss) is CrossEntropyLoss.Config
+    parts = config.parallelism.pipeline_parallel_module_fqns_per_model_part
+    assert len(parts) == 16 and parts[-1] == ["layers.60", "norm", "lm_head"]
+    assert not config.optim.enable_accelerator_graph
+    assert not config.training.disable_accelerator_graphs
+    assert config.model.local_compile.regions == []

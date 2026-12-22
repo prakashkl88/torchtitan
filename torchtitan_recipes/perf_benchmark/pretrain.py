@@ -94,10 +94,11 @@ def deepseek_v3_671b_mlperf_256gpu() -> Trainer.Config:
 
     Not copied:
 
-    - PP4 x DP64 becomes FSDP256, no PP. torchtitan does not run MTP with PP
-      (torchtitan/models/deepseek_v3/MTP.md), so keeping the model's MTP layer
-      rules out PP. The reference's distributed optimizer shards only optimizer
-      state over its 64 DP ranks, so it needs PP for bf16 weights and gradients;
+    - PP4 x DP64 becomes FSDP256, no PP; ``deepseek_v3_671b_mtp1_pp4_mlperf``
+      in ``torchtitan_recipes.models.deepseek_v3`` runs PP4 with the MTP layer
+      (torchtitan/models/deepseek_v3/MTP.md). The reference's distributed
+      optimizer shards only optimizer state over its 64 DP ranks, so it needs
+      PP for bf16 weights and gradients;
       FSDP shards weights, gradients and optimizer state over 256 ranks. Each rank
       accumulates 60 microbatches per step instead of PP's 240.
     - recompute_modules moe_act (the routed experts' activation alone) has no

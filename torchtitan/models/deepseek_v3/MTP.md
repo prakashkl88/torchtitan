@@ -360,6 +360,73 @@ labels tuple to the inner loss, and routes one accumulated hidden-state
 gradient back to each model output. `MTPLossWrapper` combines the main and
 weighted auxiliary objectives as in Section 4.3.
 
+## 5. MLPerf DeepSeek-V3 671B Recipes
+
+`torchtitan_recipes.models.deepseek_v3` has four 256-GPU recipes for the
+MLPerf DeepSeek-V3 671B benchmark with one MTP layer. They share one objective,
+data order and optimizer, and differ only in the pipeline layout and the
+routing policy:
+
+| Recipe | PP / VPP / DP / EP | Routing | Dist-MoE scratch / saved-activation capacity |
+| --- | --- | --- | --- |
+| `deepseek_v3_671b_mtp1_pp4_mlperf` | 4 / 4 / 64 / 64 | learned | 4x / 1.5x |
+| `deepseek_v3_671b_mtp1_pp4_mlperf_balanced_routing` | 4 / 4 / 64 / 64 | round-robin | 1x / 1x |
+| `deepseek_v3_671b_mtp1_pp2_mlperf` | 2 / 8 / 128 / 64 | learned | 4x / 1.5x |
+| `deepseek_v3_671b_mtp1_pp2_mlperf_balanced_routing` | 2 / 8 / 128 / 64 | round-robin | 1x / 1x |
+
+Capacities are relative to balanced routing. Dist-MoE processes every routed
+token: routing beyond the saved-activation capacity is recomputed in backward,
+and routing beyond the scratch capacity is an error. The balanced-routing
+recipes exist for performance measurements; they still compute the sequence
+balance loss from the unbiased router scores, so the objective is unchanged.
+
+Shared contract, following the MLPerf reference:
+
+- Model: 61 decoder layers and one MTP layer (`mtp_scale=0.1`), sequence
+  length 4096, one row per microbatch, global batch 15360 rows. The 16
+  pipeline stages hold four decoder layers each; the first adds the embedding,
+  and the last holds layer 60, the head, the MTP layer and the embedding
+  replica.
+- Data: the caller passes indexed sources of already-aligned token rows and the
+  warmed Hugging Face checkpoint directory. Rows are read in global index
+  order with strided data-parallel ownership, so update `n` consumes the same
+  samples at any DP degree. Storage-specific sources stay outside TorchTitan;
+  a zero-argument recipe can bind them for the config loader.
+- Routing: 256 experts, top-8, eight groups with four selected, sigmoid scores
+  from the FP32-logit router gate, route scale 2.5, expert-bias update rate
+  0.001. The sequence balance loss (coefficient 0.01,
+  `MicrobatchWiseLoadBalanceLoss.Config(top_k=8)`) counts plain top-k over the
+  unbiased scores, not the biased, group-limited dispatch map. Routing, the
+  balance loss and the cross entropy run in the `router`, `moe_aux_loss` and
+  `loss` local_compile regions.
+- Optimizer: AdamW with BF16 moments, peak LR 2.3238e-5, betas (0.9, 0.95),
+  epsilon 1e-8, weight decay 0.033 except on norms and biases, clipping at 1.0.
+  Updates 1-5 apply LR multipliers 0, 0.25, 0.5, 0.75 and 1
+  (`warmup_start_factor=0.0`), then cosine decay to 5e-6 over 11996 updates.
+- Precision: FP32 parameters and optimizer update, BF16 FSDP gathers and
+  gradient reduction, MXFP8 dense projections (including the head and the MTP `eh_proj`) and
+  Dist-MoE experts, dense causal BF16 SDPA.
+- Validation: after every update, one fixed batch of 1024 rows. The MLPerf
+  target applies to the main-prediction loss, which `MTPLossWrapper` reports
+  under `mtp/main/` separately from the MTP depth and the total.
+- Steps: 60. The reference stops at the validation target, which the
+  reference and TorchTitan runs reached between updates 48 and 50; TorchTitan
+  has no target-based stop.
+- Accelerator graphs: training, optimizer and validation are captured. The
+  recipes skip the reference's synthetic pre-measurement steps, so they warm up
+  for one eager update (`accelerator_graph_warmup_steps=1`) instead of two.
+
+The verified `deepseek_v3_671b_dist_moe_mxfp8` recipe shares the learned PP4
+model, pipeline split, objective, optimizer, precision, accelerator graphs and
+Dist-MoE capacity through one builder. It keeps the generic packed C4 data (up
+to 32 documents of attention metadata per row) and fused-MLA varlen attention,
+and has no validation, MLPerf seed, step count or checkpoint load. Its
+GraphTrainer variant passes `num_mtp_layers=0` because GraphPP has no MTP
+stages.
+
+These recipes describe the configuration contract. Throughput and
+convergence come from full-scale runs, not from the unit tests.
+
 ## TODO
 
 ### 1. Remaining Pipeline Modes
