@@ -20,10 +20,14 @@ from torchtitan.distributed.storage_sharding import FlexShardConfig, FullyShardC
 from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
 from torchtitan.models.common.linear import Linear
+from torchtitan.models.common.moe import MoE
 from torchtitan.models.common.moe.token_dispatcher import HybridEPTokenDispatcher
 from torchtitan.observability.sdc_replayer import SDCReplayer
 from torchtitan.training_engine import TrainingEngine
 from torchtitan_recipes.data import c4_document_capacity
+from torchtitan_recipes.tests.graph_trainer.deepseek_v3 import (
+    graph_trainer_deepseek_v3_debugmodel,
+)
 from torchtitan_recipes.tests.models.deepseek_v3 import (
     deepseek_v3_debugmodel,
     deepseek_v3_debugmodel_hybridep,
@@ -168,6 +172,15 @@ def test_graph_trainer_rejects_per_group_accelerator_graphs() -> None:
         )
 
 
+def test_graph_trainer_rejects_overlap_shared_experts() -> None:
+    config = graph_trainer_deepseek_v3_debugmodel()
+    config.activation_remat = None
+    for _, moe, _, _ in config.model.traverse(MoE.Config):
+        moe.overlap_shared_experts = True
+    with pytest.raises(ValueError, match="cannot trace overlap_shared_experts"):
+        config.__post_init__()
+
+
 def test_seed_checkpoint_requires_a_saving_checkpointer() -> None:
     config = llama3_debugmodel()
     config.create_seed_checkpoint = True
@@ -250,6 +263,30 @@ def test_ep_off_built_moe_rejects_ep_gt1() -> None:
             max_num_documents=config.dataloader.max_num_documents,
             gradient_clipper=config.optim.gradient_clipper,
         )
+
+
+def test_overlap_shared_experts_rejects_activation_remat() -> None:
+    from torchtitan.distributed.activation_remat import FullActivationRematConfig
+
+    config = deepseek_v3_debugmodel()
+    for _, moe, _, _ in config.model.traverse(MoE.Config):
+        moe.overlap_shared_experts = True
+    for activation_remat in (None, FullActivationRematConfig()):
+        context = (
+            pytest.raises(ValueError, match="overlap_shared_experts does not support")
+            if activation_remat is not None
+            else contextlib.nullcontext()
+        )
+        with context:
+            validate_model_training_config(
+                config.model,
+                parallelism=config.parallelism,
+                training=config.training,
+                debug=config.debug,
+                activation_remat=activation_remat,
+                max_num_documents=config.dataloader.max_num_documents,
+                gradient_clipper=config.optim.gradient_clipper,
+            )
 
 
 def test_hf_moe_config_accepts_ep_gt1(tmp_path) -> None:

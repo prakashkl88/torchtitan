@@ -101,8 +101,9 @@ def _forward_with_routed_mask(
         remat_should_recompute=lambda name: False,
         _maybe_zero_fill_routed_output_to_tp_partial=lambda out: out,
         shared_experts=None,
+        _record_shared_experts_start=lambda x: None,
         _maybe_all_reduce_moe_output_across_tp=lambda out: out,
-        _add_shared_experts_and_reduce_across_tp=lambda out, x: out,
+        _add_shared_experts_and_reduce_across_tp=lambda out, x, **kwargs: out,
     )
     moe_cls.forward(cast(Any, moe), torch.zeros(4, 3), padding_mask_T=padding_mask_T)
     return routed_mask_T
@@ -340,11 +341,11 @@ class TestMoE(unittest.TestCase):
                     atol=0,
                 )
 
-    def _build_moe(self):
+    def _build_moe_config(self):
         num_experts = 2
         dim = 4
         top_k = 1
-        moe = make_moe_config(
+        return make_moe_config(
             num_experts=num_experts,
             router=make_router_config(
                 dim=dim,
@@ -363,11 +364,26 @@ class TestMoE(unittest.TestCase):
             ),
             load_balance_coeff=1e-3,
             enable_sp=True,
-        ).build()
+        )
+
+    def _build_moe(self):
+        moe = self._build_moe_config().build()
         with torch.no_grad():
             moe.router.gate.weight.zero_()
         moe.routed_experts = _PassthroughRoutedExperts()
         return moe
+
+    def test_overlap_shared_experts_rejects_unsupported_configs(self):
+        config = self._build_moe_config()
+        config.overlap_shared_experts = True
+        with self.assertRaisesRegex(ValueError, "requires shared_experts"):
+            config.build()
+
+        config.shared_experts = make_shared_expert_ffn_config(
+            dim=4, hidden_dim=8, w13_param_init={}, w2_param_init={}, enable_sp=True
+        )
+        with self.assertRaisesRegex(ValueError, "requires an accelerator device"):
+            config.build()(torch.randn(6, 4))
 
     def test_eval_forward_does_not_accumulate_tokens_per_expert(self):
         dim = 4

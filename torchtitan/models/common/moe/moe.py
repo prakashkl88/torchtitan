@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from functools import cache
 from typing import cast, Protocol
 
 import spmd_types as spmd
@@ -81,6 +82,12 @@ def _masked_output_postprocess(
     valid_R1 = (row_ids_R < offsets_E[-1]).unsqueeze(-1)
     routed_output_RD = postprocess(torch.where(valid_R1, routed_output_RD, 0))
     return torch.where(valid_R1, routed_output_RD, 0)
+
+
+@cache
+def _shared_experts_stream(device: torch.device) -> torch.Stream:
+    """Return the side stream that runs overlapped shared experts on ``device``."""
+    return torch.Stream(device=device)
 
 
 class RoutedExperts(Module):
@@ -771,6 +778,11 @@ class MoE(FeedForward):
           - HybridEP: synchronous combine_tokens.
     3. Shared experts compute their output.
     4. Routed and shared expert outputs are summed.
+
+    With ``overlap_shared_experts``, step 3 runs on a side stream that waits
+    for step 1, so it runs concurrently with step 2 (routing metadata,
+    dispatch, expert computation, combine) on the caller stream. The caller
+    stream waits for it before step 4.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -783,6 +795,14 @@ class MoE(FeedForward):
         """Route with ``expert_bias_E`` but never update it: no balancing hook is registered.
         ``load_balance_coeff=None`` instead removes the bias from routing."""
         shared_experts: DenseFeedForward.Config | None = None
+        overlap_shared_experts: bool = False
+        """Run the shared experts on a side stream, concurrently with the routed
+        experts on the caller stream. Requires shared experts, an accelerator
+        device, and no activation remat.
+
+        Autograd records the same graph in the same order as sequential
+        execution; only the shared branch's stream changes. Outputs and
+        gradients are therefore bitwise identical to sequential execution."""
 
         def __post_init__(self) -> None:
             expert_counts = {
@@ -807,6 +827,9 @@ class MoE(FeedForward):
         self.shared_experts = (
             config.shared_experts.build() if config.shared_experts is not None else None
         )
+        if config.overlap_shared_experts and self.shared_experts is None:
+            raise ValueError("overlap_shared_experts requires shared_experts")
+        self.overlap_shared_experts = config.overlap_shared_experts
 
         # define fields for auxiliary-loss-free load balancing (https://arxiv.org/abs/2408.15664)
         # NOTE: router.tokens_per_expert_E is accumulated in the router forward pass.
@@ -860,6 +883,7 @@ class MoE(FeedForward):
             **router_kwargs,
         )
 
+        shared_experts_start = self._record_shared_experts_start(x_TD)
         out_TD = self.routed_experts(
             routed_x_TD,
             topk_scores_TK,
@@ -867,10 +891,70 @@ class MoE(FeedForward):
             routing_map_TE,
             padding_mask_T=routed_padding_mask_T,
         )
-        return self._add_shared_experts_and_reduce_across_tp(out_TD, x_TD)
+        return self._add_shared_experts_and_reduce_across_tp(
+            out_TD, x_TD, shared_experts_start=shared_experts_start
+        )
+
+    def _record_shared_experts_start(self, x_TD: torch.Tensor) -> torch.Event | None:
+        """Mark where overlapped shared experts start on the caller stream.
+
+        Call this after the router and immediately before the routed experts.
+        The shared experts then start with the routed experts' first kernels
+        (dispatch metadata, EP communication, and its synchronization) instead
+        of competing with the router for the GPU.
+
+        Returns:
+            An event on the caller stream, or ``None`` when the shared experts
+            run sequentially on the caller stream.
+        """
+        if not self.overlap_shared_experts:
+            return None
+        accelerator = torch.accelerator.current_accelerator()
+        if accelerator is None or x_TD.device.type != accelerator.type:
+            raise ValueError(
+                "overlap_shared_experts requires an accelerator device, got "
+                f"{x_TD.device}"
+            )
+        return torch.accelerator.current_stream(x_TD.device).record_event()
+
+    def _forward_shared_experts(
+        self, x_TD: torch.Tensor, start: torch.Event | None
+    ) -> torch.Tensor:
+        """Run the shared experts sequentially, or overlapped from ``start``.
+
+        The overlapped call is enqueued after the routed branch, so autograd
+        records and replays the same graph as sequential execution. Backward
+        runs each node on its forward stream, and the shared nodes, recorded
+        last, run first: the side stream starts the shared backward as the
+        caller stream starts the routed backward.
+
+        Args:
+            x_TD: The MoE input.
+            start: Event from ``_record_shared_experts_start``.
+        """
+        assert self.shared_experts is not None
+        if start is None:
+            return self.shared_experts(x_TD)
+        caller = torch.accelerator.current_stream(x_TD.device)
+        stream = _shared_experts_stream(x_TD.device)
+        stream.wait_event(start)
+        with stream:
+            shared_TD = self.shared_experts(x_TD)
+        caller.wait_stream(stream)
+        # Each tensor's memory returns to its allocating stream's pool. Keep it
+        # from reuse until the other stream's work enqueued before the free
+        # completes: x_TD can be freed after shared-stream backward reads it,
+        # and shared_TD after caller-stream consumers read it.
+        x_TD.record_stream(stream)
+        shared_TD.record_stream(caller)
+        return shared_TD
 
     def _add_shared_experts_and_reduce_across_tp(
-        self, routed_out_TD: torch.Tensor, x_TD: torch.Tensor
+        self,
+        routed_out_TD: torch.Tensor,
+        x_TD: torch.Tensor,
+        *,
+        shared_experts_start: torch.Event | None,
     ) -> torch.Tensor:
         """Add the shared experts' output of ``x_TD`` to the routed output and
         materialize the MoE output across TP.
@@ -878,6 +962,7 @@ class MoE(FeedForward):
         Args:
             routed_out_TD: The routed branch's output, of the routed tokens.
             x_TD: The MoE input.
+            shared_experts_start: Event from ``_record_shared_experts_start``.
         """
         if self.shared_experts is not None and is_in_batch_invariant_mode():
             # Adding a token's routed output to its TP rank's shared-expert partial
@@ -890,14 +975,14 @@ class MoE(FeedForward):
                 region_name="tp_routed_reduction",
             )
             shared_TD = self._maybe_all_reduce_moe_output_across_tp(
-                self.shared_experts(x_TD)
+                self._forward_shared_experts(x_TD, shared_experts_start)
             )
             return remat.region(
                 torch.add, self.remat_region_name("shared_add"), recompute=False
             )(routed_out_TD, shared_TD)
         out_TD = self._maybe_zero_fill_routed_output_to_tp_partial(routed_out_TD)
         if self.shared_experts is not None:
-            shared_TD = self.shared_experts(x_TD)
+            shared_TD = self._forward_shared_experts(x_TD, shared_experts_start)
             # Trailing add, always saved: it saves nothing for backward, so replay skips
             # it and its inputs need no persisting, matching checkpoint early stop.
             out_TD = remat.region(

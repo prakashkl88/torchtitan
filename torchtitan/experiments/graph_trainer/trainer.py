@@ -38,6 +38,7 @@ from torchtitan.experiments.graph_trainer.traced_optimizer import (
 )
 from torchtitan.models.base import BaseModel
 from torchtitan.models.common.linear import Linear
+from torchtitan.models.common.moe import MoE
 from torchtitan.observability import structured_logger as sl
 from torchtitan.trainer import Trainer
 from torchtitan.training_engine import (
@@ -536,6 +537,18 @@ class GraphTrainer(Trainer):
                     "GraphTrainer traces the backward, which cannot add a WGRAD "
                     "into weight.grad in place. Set inplace_wgrad_accum=False on "
                     f"{enabled}."
+                )
+            # TODO: lower parallel shared-expert branches in the traced graph;
+            # make_fx cannot trace the eager stream fork's record_stream calls.
+            overlapped = [
+                fqn
+                for fqn, moe, _, _ in self.model.traverse(MoE.Config)
+                if moe.overlap_shared_experts
+            ]
+            if overlapped:
+                raise ValueError(
+                    "GraphTrainer cannot trace overlap_shared_experts; disable it "
+                    f"on {overlapped}."
                 )
             from torchtitan.models.common.attention.cp_kda import (
                 ContextParallelInnerKDA,

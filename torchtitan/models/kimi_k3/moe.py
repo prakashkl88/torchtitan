@@ -77,6 +77,7 @@ class KimiLatentMoE(MoE):
         routed_down_TD = self.routed_down(routed_x_TD)
         # The token dispatcher reads the routed_down projection output with bare ops.
         remat.recompute_needs_tensor(routed_down_TD)
+        shared_experts_start = self._record_shared_experts_start(x_TD)
         routed_TD = self.routed_experts(
             routed_down_TD,
             weights_TK,
@@ -90,4 +91,6 @@ class KimiLatentMoE(MoE):
         # The TP zero-fill and the shared-expert add read the routed_up projection
         # output with bare ops.
         remat.recompute_needs_tensor(out_TD)
-        return self._add_shared_experts_and_reduce_across_tp(out_TD, x_TD)
+        return self._add_shared_experts_and_reduce_across_tp(
+            out_TD, x_TD, shared_experts_start=shared_experts_start
+        )

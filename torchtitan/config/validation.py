@@ -222,6 +222,15 @@ def validate_model_training_config(
                     f"{moe_fqn}.num_experts ({moe.num_experts}) must be "
                     f"divisible by expert_parallel_degree ({ep})."
                 )
+            # Checkpoint replay recomputes saved tensors on the stream of the
+            # backward node that first unpacks them. A tensor both branches
+            # read, such as the MoE input, would be produced on one stream and
+            # read on the other without synchronization.
+            if moe.overlap_shared_experts and activation_remat is not None:
+                raise ValueError(
+                    f"{moe_fqn}.overlap_shared_experts does not support "
+                    "activation_remat; disable one of them."
+                )
 
         for fqn, dispatcher, _, _ in model.traverse(LocalTokenDispatcher.Config):
             if ep == 1 and isinstance(
