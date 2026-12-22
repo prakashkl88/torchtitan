@@ -57,7 +57,9 @@ def _preprocess(model, input_dict, **kwargs):
         return model.preprocess_inputs(
             input_dict,
             parallelism_context=SimpleNamespace(
-                cp_enabled=False, activate_spmd=contextlib.nullcontext
+                cp_enabled=False,
+                pp_enabled=False,
+                activate_spmd=contextlib.nullcontext,
             ),
             parallelism=SimpleNamespace(),
             **kwargs,

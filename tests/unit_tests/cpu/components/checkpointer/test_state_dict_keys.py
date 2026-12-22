@@ -228,6 +228,39 @@ class TestStateDictKeys(unittest.TestCase):
             self.assertTrue(torch.equal(param, value))
         self.assertEqual(optim.param_groups[0]["lr"], saved_lr)
 
+    def test_load_keeps_same_fqn_optimizer_states_separate(self) -> None:
+        """Two model parts on one rank that hold the same FQNs, like the copies of
+        one parameter on two pipeline stages, keep separate optimizer states
+        after a load. The merged flat dict holds one tensor per FQN; sharing it
+        would update the moments and step counter twice per step."""
+        model_parts = [_build_debugmodel(), _build_debugmodel()]
+        model_parts[1].load_state_dict(model_parts[0].state_dict())
+        optimizers = _debugmodel_optimizer_config().build(model_parts=model_parts)
+
+        def step_with_equal_grads() -> None:
+            for param, copy in zip(
+                model_parts[0].parameters(), model_parts[1].parameters()
+            ):
+                param.grad = torch.randn_like(param)
+                copy.grad = param.grad.clone()
+            optimizers.step()
+
+        step_with_equal_grads()
+        optimizers.load_state_dict(optimizers.state_dict())
+        step_with_equal_grads()
+
+        part_optimizers = optimizers.optimizers
+        for (fqn, param), copy in zip(
+            model_parts[0].named_parameters(), model_parts[1].parameters()
+        ):
+            self.assertTrue(torch.equal(param, copy), f"{fqn} copies diverged")
+            for name, value in part_optimizers[0].state[param].items():
+                copy_value = part_optimizers[1].state[copy][name]
+                self.assertNotEqual(
+                    value.data_ptr(), copy_value.data_ptr(), f"{fqn} shares {name}"
+                )
+                self.assertTrue(torch.equal(value, copy_value), f"{fqn} {name}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -181,7 +181,7 @@ class TestLoss(unittest.TestCase):
                     "positions": positions,
                     "padding_mask": padding_mask,
                 },
-                parallelism_context=SimpleNamespace(cp_enabled=False),
+                parallelism_context=SimpleNamespace(cp_enabled=False, pp_enabled=False),
                 parallelism=SimpleNamespace(),
                 max_num_documents=2,
                 global_routing_token_counts=routing_token_counts,
@@ -237,6 +237,55 @@ class TestLoss(unittest.TestCase):
         )
         torch.testing.assert_close(loss_token_counts, torch.tensor([8, 4, 2]))
         torch.testing.assert_close(routing_token_counts, torch.tensor([6, 4, 2]))
+
+    def test_mtp_preprocess_under_pp_passes_shifted_tokens_as_model_kwargs(self):
+        """Under PP only the first stage gets the inputs, so the main tokens are
+        the input and the shifted tokens are a model kwarg, which every stage
+        gets. The engine preprocesses on its first local stage, which without
+        the final stage holds no MTP layers, so preprocessing must not depend
+        on them."""
+        tokens = torch.tensor([10, 11, 12, 20, 21, 22])
+        positions = torch.tensor([0, 1, 2, 0, 1, 2])
+        input_dict = {
+            "input": tokens,
+            "labels": torch.arange(6),
+            "positions": positions,
+            "padding_mask": torch.zeros(6, dtype=torch.bool),
+        }
+        whole_model = _FakeMTPDecoder(skip_lm_head=True, num_mtp_layers=2)
+        first_stage = _FakeMTPDecoder(skip_lm_head=True, num_mtp_layers=2)
+        first_stage.mtp_layers = nn.ModuleList()
+        with patch(
+            "torchtitan.models.common.mtp.annotate_input_spmd_types",
+            side_effect=lambda _parallelism_context, batch, _input_sharding: batch,
+        ):
+            expected = whole_model.preprocess_inputs(
+                dict(input_dict),
+                parallelism_context=SimpleNamespace(cp_enabled=False, pp_enabled=False),
+                parallelism=SimpleNamespace(),
+            )
+            actual = first_stage.preprocess_inputs(
+                dict(input_dict),
+                parallelism_context=SimpleNamespace(cp_enabled=False, pp_enabled=True),
+                parallelism=SimpleNamespace(),
+            )
+        (main_tokens, *shifted_tokens), labels, kwargs, _ = expected
+        pp_tokens, pp_labels, pp_kwargs, _ = actual
+        self.assertIsInstance(pp_tokens, torch.Tensor, "PP stages send one tensor")
+        torch.testing.assert_close(pp_tokens, main_tokens)
+        for name, expected_items, actual_items in (
+            ("labels", labels, pp_labels),
+            ("mtp_input_tokens", shifted_tokens, pp_kwargs.pop("mtp_input_tokens")),
+            (
+                "mtp_input_valid_masks",
+                kwargs.pop("mtp_input_valid_masks"),
+                pp_kwargs.pop("mtp_input_valid_masks"),
+            ),
+        ):
+            self.assertEqual(len(actual_items), len(expected_items), name)
+            for expected_item, actual_item in zip(expected_items, actual_items):
+                torch.testing.assert_close(actual_item, expected_item, msg=name)
+        self.assertEqual(pp_kwargs.keys(), kwargs.keys())
 
     def test_mtp_counts_chat_targets_separately_from_routing(self):
         labels = torch.tensor([IGNORE_INDEX, IGNORE_INDEX, 12, 13])
@@ -1326,6 +1375,7 @@ class _FakeMTPDecoder(DeepSeekV3Model):
         self.norm = nn.Identity()
         self.lm_head = nn.Linear(4, 16, bias=False)
         self.mtp_layers = nn.ModuleList(_AddMTPBlock() for _ in range(num_mtp_layers))
+        self.num_mtp_layers = num_mtp_layers
 
     def _get_attention_metadata(self, positions, **kwargs):
         del positions, kwargs

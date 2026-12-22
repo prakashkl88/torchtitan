@@ -31,7 +31,7 @@ from torchtitan.models.common.config_utils import (
     DEFAULT_DEBUG_MODEL_SEQ_LEN,
 )
 from torchtitan.models.common.moe.token_dispatcher import HybridEPTokenDispatcher
-from torchtitan.models.common.mtp import MTPLossWrapper
+from torchtitan.models.common.mtp import MTPGradientClipper, MTPLossWrapper
 
 from torchtitan.models.deepseek_v3 import build_model_config
 from torchtitan.observability.metrics import MetricsProcessor
@@ -118,6 +118,8 @@ def deepseek_v3_debugmodel_mtp(
         parallelism=config.parallelism,
     )
     config.dataloader.num_mtp_layers = num_mtp_layers
+    # Required with pipeline parallelism; the default clipper without it.
+    config.optim.gradient_clipper = MTPGradientClipper.Config()
     config.loss = ChunkedLossWrapper.Config(
         loss_fn=MTPLossWrapper.Config(
             loss_fn=CrossEntropyLoss.Config(
@@ -125,6 +127,29 @@ def deepseek_v3_debugmodel_mtp(
             ),
         ),
     )
+    return config
+
+
+def deepseek_v3_debugmodel_mtp_pp2_dp2_ep2() -> Trainer.Config:
+    """MTP with real PP2 x FSDP2 x EP2 collectives on four GPUs.
+
+    Interleaved1F1B gives each PP rank two stages, so the canonical
+    tok_embeddings (stage 0) and its MTP replica (stage 3) are on different
+    PP ranks.
+    """
+    parallelism = ParallelismConfig(
+        pipeline_parallel_degree=2,
+        pipeline_parallel_schedule="Interleaved1F1B",
+        num_pp_microbatches=4,
+        data_parallel_shard_degree=2,
+        expert_parallel_degree=2,
+    )
+    config = deepseek_v3_debugmodel_mtp(seq_len=128, parallelism=parallelism)
+    config.training.num_tokens_per_microbatch_per_dp_rank = 128
+    config.training.num_tokens_per_train_step = 1024
+    config.training.steps = 10
+    config.debug.seed = 42
+    config.debug.deterministic = True
     return config
 
 

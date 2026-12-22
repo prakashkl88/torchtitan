@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import dataclasses
 import re
 from unittest import mock
 
@@ -19,16 +20,21 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     with_comms,
 )
 
-from torchtitan.components.loss import ChunkedLossWrapper
-from torchtitan.config import PrecisionConfig
+from torchtitan.components.loss import ChunkedLossWrapper, IGNORE_INDEX
+from torchtitan.config import PrecisionConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.distributed.storage_sharding import FullyShardConfig
+from torchtitan.distributed.utils import get_local_tensor
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.decoder_sharding import replicated_state_sharding_config
 from torchtitan.models.common.linear import Linear
-from torchtitan.models.common.mtp import MTPLossWrapper
+from torchtitan.models.common.mtp import (
+    MTPGradientClipper,
+    MTPLossWrapper,
+    roll_mtp_sequence,
+)
 from torchtitan.models.deepseek_v3 import build_model_config
 
 _NUM_MTP_LAYERS = 2
@@ -259,3 +265,258 @@ class TestMTPFSDPGathers(DTensorTestBase):
 
 
 instantiate_parametrized_tests(TestMTPFSDPGathers)
+
+
+class TestMTPPipeline(DTensorTestBase):
+    """Real two-rank eager PP for an MTP model against the unsplit model.
+
+    ``MTPDecoder.pipeline`` places the MTP layer and a ``tok_embeddings``
+    replica on the final stage; the replica's owner is the other PP rank
+    under 1F1B and the same rank under ZBVZeroBubble. The test checks the
+    stage ownership, the post-init synchronization of the replica, the
+    gradients after a pipeline step, ``MTPGradientClipper`` (the embedding
+    counts once in the norm; both copies end with the same summed and clipped
+    gradient), and that both copies take identical AdamW updates.
+    """
+
+    device_type = "cpu"
+
+    @property
+    def world_size(self):
+        return 2
+
+    @with_comms
+    @parametrize("schedule", ("1F1B", "ZBVZeroBubble"))
+    def test_matches_unsplit_model(self, schedule):
+        torch.set_num_threads(1)
+        num_microbatches = 4
+        max_norm = 0.01
+        parallelism = ParallelismConfig(
+            pipeline_parallel_degree=2,
+            pipeline_parallel_schedule=schedule,
+            num_pp_microbatches=num_microbatches,
+        )
+        parallelism_context = ParallelismContext(
+            dp_replicate=1,
+            dp_shard=1,
+            cp=1,
+            tp=1,
+            pp=2,
+            ep=1,
+            world_size=self.world_size,
+            enable_sequence_parallel=False,
+            storage_sharding=parallelism.storage_sharding,
+        )
+        with (
+            mock.patch("torchtitan.distributed.parallelism_context.device_type", "cpu"),
+            parallelism_context.activate_spmd(),
+        ):
+            config = build_model_config(
+                "debugmodel",
+                parallelism=parallelism,
+                num_mtp_layers=1,
+                seq_len=_SEQ_LEN,
+            )
+            config.lm_head.inplace_wgrad_accum = False
+
+            def build():
+                model = config.build()
+                for key in model.layers:
+                    model.layers[key] = _Block(config.dim)
+                model.mtp_layers[0] = _MTPBlock(config.dim)
+                return model
+
+            torch.manual_seed(42)
+            reference = build()
+            with torch.no_grad():
+                for parameter in reference.parameters():
+                    torch.nn.init.normal_(parameter, std=0.02)
+            with torch.device("meta"):
+                model = build()
+            loss_config = MTPLossWrapper.Config(mtp_scale=0.5)
+            pipeline_kwargs = dict(
+                parallelism_context=parallelism_context,
+                training=TrainingConfig(num_tokens_per_microbatch_per_dp_rank=_SEQ_LEN),
+                # fp32 compute, as in the unsplit reference.
+                precision=PrecisionConfig(param_dtype="float32"),
+                activation_remat=None,
+                dump_folder="",
+                device=torch.device("cpu"),
+                model_config=config,
+                loss_fn=loss_config.build(),
+                local_compile=LocalCompileConfig(),
+            )
+            # An explicit split must already hold the replica on the last stage.
+            num_layers = len(config.layers)
+            missing_replica = dataclasses.replace(
+                parallelism,
+                pipeline_parallel_module_fqns_per_model_part=[
+                    ["tok_embeddings", "layers.0"],
+                    [
+                        *(f"layers.{i}" for i in range(1, num_layers)),
+                        "norm",
+                        "lm_head",
+                        "mtp_layers.0",
+                    ],
+                ],
+            )
+            with self.assertRaisesRegex(ValueError, "exactly the first and last"):
+                model.pipeline(parallelism=missing_replica, **pipeline_kwargs)
+            schedule_runner, model_parts, has_first, has_last = model.pipeline(
+                parallelism=parallelism, **pipeline_kwargs
+            )
+
+            # 1. Ownership: tok_embeddings on the first and last stages, the MTP
+            # layer only on the last; both copies keep the canonical FQN.
+            pp_rank = self.rank
+            replica_pp_rank = 0 if schedule == "ZBVZeroBubble" else 1
+            for part in model_parts:
+                self.assertEqual(part._tok_embeddings_pp_ranks, (0, replica_pp_rank))
+                if part.mtp_layers:
+                    self.assertIsNotNone(part.tok_embeddings, "final stage replica")
+                    self.assertIsNotNone(part.lm_head)
+            local_fqns = {
+                fqn for part in model_parts for fqn, _ in part.named_parameters()
+            }
+            self.assertEqual(
+                "tok_embeddings.weight" in local_fqns, pp_rank in (0, replica_pp_rank)
+            )
+
+            # 2. Post-init synchronization fills a perturbed replica.
+            reference_state = reference.state_dict()
+            for part in model_parts:
+                part.to_empty(device="cpu")
+                with torch.no_grad():
+                    for fqn, parameter in part.named_parameters():
+                        get_local_tensor(parameter).copy_(reference_state[fqn])
+                    if part.mtp_layers:
+                        get_local_tensor(part.tok_embeddings.weight).zero_()
+            with torch.no_grad():
+                type(model)._synchronize_shared_parameters(
+                    model_parts, parallelism_context
+                )
+            for part in model_parts:
+                if part.tok_embeddings is not None:
+                    torch.testing.assert_close(
+                        get_local_tensor(part.tok_embeddings.weight),
+                        reference.tok_embeddings.weight,
+                        rtol=0,
+                        atol=0,
+                        msg="tok_embeddings copy differs after synchronization",
+                    )
+
+            # 3. One pipeline step against the unsplit model. Under PP the
+            # final stage reads the shifted tokens from the model kwargs.
+            torch.manual_seed(0)
+            vocab_size = config.vocab_size
+            positions = torch.arange(_SEQ_LEN)
+            microbatches = []
+            for _ in range(num_microbatches):
+                tokens = torch.randint(vocab_size, (_SEQ_LEN,))
+                labels = torch.randint(vocab_size, (_SEQ_LEN,))
+                shifted, valid = roll_mtp_sequence(
+                    tokens,
+                    shift=1,
+                    positions=positions,
+                    fill_value=0,
+                    return_valid_mask=True,
+                )
+                shifted_labels = roll_mtp_sequence(
+                    labels, shift=1, positions=positions, fill_value=IGNORE_INDEX
+                )
+                microbatches.append((tokens, shifted, valid, (labels, shifted_labels)))
+            counts = torch.tensor(
+                [num_microbatches * _SEQ_LEN, num_microbatches * (_SEQ_LEN - 1)]
+            )
+            reference_loss_fn = loss_config.build()
+            for tokens, shifted, valid, labels in microbatches:
+                predictions = reference(
+                    (tokens, shifted), positions, mtp_input_valid_masks=(valid,)
+                )
+                reference_loss_fn(predictions, labels, counts)[0].backward()
+            schedule_runner.step(
+                arg_mbs=[(mb[0],) for mb in microbatches] if has_first else None,
+                kwarg_mbs=[
+                    {
+                        "positions": positions,
+                        "mtp_input_valid_masks": (mb[2],),
+                        "mtp_input_tokens": (mb[1],),
+                    }
+                    for mb in microbatches
+                ],
+                target_mbs=[mb[3] for mb in microbatches] if has_last else None,
+                losses=[] if has_last else None,
+                loss_kwarg_mbs=[
+                    {"global_loss_token_counts": counts} for _ in microbatches
+                ],
+                return_outputs=False,
+            )
+
+            # 4. Clip: the logical embedding counts once in the norm.
+            clipper = MTPGradientClipper.Config().build()
+            clipper.bind_model_parts(model_parts)
+            parameters = [p for part in model_parts for p in part.parameters()]
+            total_norm = clipper.clip_grad_norm_(
+                parameters, max_norm, parallelism_context=parallelism_context
+            )
+            expected_norm = torch.nn.utils.clip_grad_norm_(
+                reference.parameters(), max_norm
+            )
+            torch.testing.assert_close(total_norm, expected_norm)
+            self.assertGreater(float(expected_norm), max_norm, "clipping must apply")
+            reference_parameters = dict(reference.named_parameters())
+            for part in model_parts:
+                for fqn, parameter in part.named_parameters():
+                    torch.testing.assert_close(
+                        get_local_tensor(parameter.grad),
+                        reference_parameters[fqn].grad,
+                        msg=f"clipped gradient of {fqn}",
+                    )
+
+            # 5. Both copies take identical AdamW updates.
+            optimizer = torch.optim.AdamW(parameters, lr=0.01)
+            reference_optimizer = torch.optim.AdamW(reference.parameters(), lr=0.01)
+            optimizer.step()
+            reference_optimizer.step()
+            copies = [
+                part.tok_embeddings.weight
+                for part in model_parts
+                if part.tok_embeddings is not None
+            ]
+            for copy in copies:
+                torch.testing.assert_close(
+                    get_local_tensor(copy),
+                    reference.tok_embeddings.weight,
+                    msg="updated embedding",
+                )
+            pp_group = parallelism_context.get_mesh("pp").get_group()
+            if len(copies) == 1:
+                # The canonical owner sends its copy and AdamW state to the
+                # replica owner, which compares them bitwise with its own.
+                own = [copies[0].detach(), *optimizer.state[copies[0]].values()]
+                for tensor in map(get_local_tensor, own):
+                    if pp_rank == 0:
+                        torch.distributed.send(tensor, group=pp_group, group_dst=1)
+                    else:
+                        canonical = torch.empty_like(tensor)
+                        torch.distributed.recv(canonical, group=pp_group, group_src=0)
+                        torch.testing.assert_close(canonical, tensor, rtol=0, atol=0)
+            elif copies:
+                canonical, replica = copies
+                torch.testing.assert_close(
+                    get_local_tensor(canonical),
+                    get_local_tensor(replica),
+                    rtol=0,
+                    atol=0,
+                )
+                for name, value in optimizer.state[canonical].items():
+                    torch.testing.assert_close(
+                        get_local_tensor(value),
+                        get_local_tensor(optimizer.state[replica][name]),
+                        rtol=0,
+                        atol=0,
+                        msg=f"AdamW {name} of the two copies",
+                    )
+
+
+instantiate_parametrized_tests(TestMTPPipeline)

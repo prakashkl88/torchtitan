@@ -201,10 +201,24 @@ def _unflatten_optim_state_dict(
             ids.append(param_id)
             if param in optim.state:
                 param_state: dict[str, Any] = {}
-                for state_name in optim.state[param]:
+                for state_name, live_value in optim.state[param].items():
                     flat_key = f"state.{fqn}.{state_name}"
                     if flat_key in flat_sd:
-                        param_state[state_name] = flat_sd[flat_key]
+                        value = flat_sd[flat_key]
+                        # A flat dict merged from several optimizers holds one
+                        # tensor per FQN. When two optimizers on this rank own
+                        # parameters with the same FQN (copies of one parameter
+                        # on two pipeline stages), DCP loaded into the other
+                        # optimizer's tensor: copy it into this one's, so the two
+                        # never share, and double-update, one state tensor.
+                        if (
+                            isinstance(live_value, torch.Tensor)
+                            and isinstance(value, torch.Tensor)
+                            and value is not live_value
+                        ):
+                            live_value.copy_(value)
+                            value = live_value
+                        param_state[state_name] = value
                     else:
                         # State value is itself a nested dict (e.g. Shampoo).
                         nested = _reconstruct_nested(flat_sd, flat_key)
