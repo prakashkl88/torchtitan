@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from functools import cache
@@ -873,18 +874,225 @@ class QuantileBalancer(Module):
             )
 
 
+def _balance_stats_and_denominator(
+    scores_TE: torch.Tensor,
+    routing_map_TE: torch.Tensor,
+    padding_mask_T: torch.Tensor | None,
+    top_k: int | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return per-token ``[counted expert, normalized score]`` rows and denominators.
+
+    Args:
+        scores_TE: Router scores ``(T, E)``.
+        routing_map_TE: Router dispatch map ``(T, E)``; counted when ``top_k``
+            is None.
+        padding_mask_T: Boolean ``(T,)`` mask that is true for padding.
+        top_k: None counts ``routing_map_TE`` and normalizes like
+            ``F.normalize(p=1)``. An int counts each token's ``top_k`` largest
+            normalized scores (ties go to the lower expert index) and
+            normalizes by ``sum + 1e-20``.
+
+    Returns:
+        ``(stats_T2E, denominator_T1)``: ``stats_T2E[:, 0]`` is the counted
+        expert indicator and ``stats_T2E[:, 1]`` the normalized score, both zero
+        on padding rows, so one column reduction yields counts and score sums.
+        Padding rows have an infinite denominator, which zeroes their
+        normalized scores and their gradient.
+    """
+    if top_k is None:
+        denominator_T1 = scores_TE.abs().sum(dim=-1, keepdim=True).clamp_min(1e-12)
+    else:
+        denominator_T1 = scores_TE.sum(dim=-1, keepdim=True) + 1e-20
+    if padding_mask_T is not None:
+        denominator_T1 = denominator_T1.masked_fill(
+            padding_mask_T.unsqueeze(-1), float("inf")
+        )
+    probs_TE = scores_TE / denominator_T1
+    if top_k is None:
+        selected_TE = routing_map_TE
+    elif torch.compiler.is_compiling():
+        # Top-k membership as k rounds of (row max, lowest index attaining it):
+        # two plain row reductions per round that fuse into the row kernel,
+        # unlike a topk + scatter pair (but ~100 kernels in eager). This needs
+        # only a membership mask, so it uses int32 index math instead of the
+        # router's int64 _topk_columns ids, which measured slower here.
+        E = scores_TE.size(-1)
+        expert_ids_E = torch.arange(E, device=scores_TE.device, dtype=torch.int32)
+        remaining_TE = probs_TE
+        selected_TE = torch.zeros_like(scores_TE, dtype=torch.bool)
+        for _ in range(top_k):
+            max_T1 = remaining_TE.amax(dim=-1, keepdim=True)
+            chosen_T1 = torch.where(remaining_TE == max_T1, expert_ids_E, E).amin(
+                dim=-1, keepdim=True
+            )
+            chosen_TE = expert_ids_E == chosen_T1
+            selected_TE = selected_TE | chosen_TE
+            remaining_TE = remaining_TE.masked_fill(chosen_TE, float("-inf"))
+    else:
+        # Same selection: a stable descending sort ranks ties by lower index.
+        expert_ids_TK = probs_TE.sort(dim=-1, descending=True, stable=True).indices[
+            :, :top_k
+        ]
+        selected_TE = torch.zeros_like(scores_TE, dtype=torch.bool).scatter_(
+            -1, expert_ids_TK, True
+        )
+    if top_k is not None and padding_mask_T is not None:
+        # The router already masks its dispatch map.
+        selected_TE = selected_TE & ~padding_mask_T.unsqueeze(-1)
+    stats_T2E = torch.stack((selected_TE.to(scores_TE.dtype), probs_TE), dim=1)
+    return stats_T2E, denominator_T1
+
+
 @local_compile("moe_aux_loss", is_batch_invariant=False, is_bitwise=False)
 def _microbatch_load_balance_local_stats(
     scores_TE: torch.Tensor,
     routing_map_TE: torch.Tensor,
     padding_mask_T: torch.Tensor | None,
+    top_k: int | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute local counts and score sums without a compiled ``[T, E]`` temporary."""
-    counts_E = routing_map_TE.to(scores_TE.dtype).sum(dim=0)
-    probs_TE = F.normalize(scores_TE, p=1, dim=-1)
-    if padding_mask_T is not None:
-        probs_TE = probs_TE * ~padding_mask_T.unsqueeze(-1)
-    return counts_E, probs_TE.sum(dim=0)
+    """Compute this rank's per-expert counts and normalized-score sums."""
+    stats_T2E, _ = _balance_stats_and_denominator(
+        scores_TE, routing_map_TE, padding_mask_T, top_k
+    )
+    counts_E, prob_sums_E = stats_T2E.sum(dim=0)
+    return counts_E, prob_sums_E
+
+
+# The fused forward sums columns as static row-block partials and combines them
+# unrolled in the kernel that also normalizes frequencies and takes the dot;
+# Inductor's own split reduction would add a separate combine kernel. The
+# partial count gives the column reduction enough row blocks (CTAs) at E = 256.
+_FUSED_BALANCE_LOSS_PARTIALS = 32
+# The kernels take microseconds:
+# - Programmatic dependent launch overlaps each kernel's launch with its
+#   predecessor's tail (kernels wait on the predecessor before their loads).
+# - Eager autotuning samples mostly measure host launch and argument cloning, so
+#   time CUDA graph replays instead. The forward's scores were just written by
+#   the router (warm L2, so unrolled replays); the backward reads them from HBM
+#   long after (one flushed replay per sample).
+_FUSED_BALANCE_LOSS_FORWARD_OPTIONS = {
+    "split_reductions": False,
+    "triton.enable_pdl": True,
+    "autotune_cudagraph_benchmarking": True,
+    "autotune_cudagraph_benchmarking_iters": 16,
+}
+_FUSED_BALANCE_LOSS_BACKWARD_OPTIONS = {
+    "triton.enable_pdl": True,
+    "autotune_cudagraph_benchmarking": True,
+}
+
+
+@local_compile(
+    "moe_aux_loss",
+    is_batch_invariant=False,
+    is_bitwise=False,
+    options=_FUSED_BALANCE_LOSS_FORWARD_OPTIONS,
+)
+def _microbatch_load_balance_loss_forward(
+    scores_TE: torch.Tensor,
+    routing_map_TE: torch.Tensor,
+    padding_mask_T: torch.Tensor | None,
+    top_k: int | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return the raw loss, frequencies ``f_E`` and the score denominators."""
+    T, E = scores_TE.shape
+    stats_T2E, denominator_T1 = _balance_stats_and_denominator(
+        scores_TE, routing_map_TE, padding_mask_T, top_k
+    )
+    # 1. One column reduction over [T, 2, E] stats yields counts and score sums
+    #    per row block. In top-k mode the row kernel writes the stats once,
+    #    keeping the selection rounds out of the column reduction's loop.
+    # 2. The partials are combined by unrolled adds, so the combine, Eq. 18's
+    #    normalization and Eq. 17's dot run as one persistent kernel (eager
+    #    would launch one kernel per add, so it sums all rows at once).
+    num_partials = (
+        math.gcd(T, _FUSED_BALANCE_LOSS_PARTIALS)
+        if torch.compiler.is_compiling()
+        else 1
+    )
+    partials_P2E = stats_T2E.view(num_partials, T // num_partials, 2, E).sum(dim=1)
+    counts_E, prob_sums_E = partials_P2E[0]
+    for partial in range(1, num_partials):
+        counts_E = counts_E + partials_P2E[partial, 0]
+        prob_sums_E = prob_sums_E + partials_P2E[partial, 1]
+    f_E = F.normalize(counts_E, p=1, dim=0) * E
+    return (f_E * prob_sums_E).sum(), f_E, denominator_T1
+
+
+@local_compile(
+    "moe_aux_loss",
+    is_batch_invariant=False,
+    is_bitwise=False,
+    options=_FUSED_BALANCE_LOSS_BACKWARD_OPTIONS,
+)
+def _microbatch_load_balance_loss_backward(
+    grad_loss: torch.Tensor,
+    scores_TE: torch.Tensor,
+    f_E: torch.Tensor,
+    denominator_T1: torch.Tensor,
+    top_k: int | None,
+) -> torch.Tensor:
+    """Return the scores' gradient of ``sum_i f_i * sum_t s_ti / d_t``.
+
+    Padding rows need no mask: their infinite ``d_t`` zeroes every term.
+    """
+    coefficients_E = grad_loss * f_E
+    # d(s / d)/ds through d: -sum_i c_i s_ti / d_t^2, times dd/ds.
+    denominator_grad_T1 = (
+        -coefficients_E * (scores_TE / denominator_T1 / denominator_T1)
+    ).sum(dim=-1, keepdim=True)
+    grad_TE = coefficients_E / denominator_T1
+    if top_k is None:
+        # F.normalize: dd/ds = sign(s) above the 1e-12 clamp, zero at or below.
+        grad_TE = (
+            grad_TE
+            + torch.where(denominator_T1 > 1e-12, denominator_grad_T1, 0.0)
+            * scores_TE.sign()
+        )
+    else:
+        grad_TE = grad_TE + denominator_grad_T1
+    return grad_TE
+
+
+class _MicrobatchLoadBalanceLoss(torch.autograd.Function):
+    """Microbatch-wise balance loss with compiled forward and backward regions.
+
+    The forward region saves only the ``[E]`` frequencies and ``[T, 1]``
+    denominators besides the scores; normalized scores, the selection and the
+    column partials stay temporaries. Inputs are detached before the forward
+    region so a ``no_grad`` call reuses its graph.
+    """
+
+    @staticmethod
+    def forward(  # pyrefly: ignore[bad-override]
+        ctx,
+        scores_TE: torch.Tensor,
+        routing_map_TE: torch.Tensor,
+        padding_mask_T: torch.Tensor | None,
+        top_k: int | None,
+    ) -> torch.Tensor:
+        loss, f_E, denominator_T1 = _microbatch_load_balance_loss_forward(
+            scores_TE.detach(), routing_map_TE, padding_mask_T, top_k
+        )
+        ctx.top_k = top_k
+        ctx.save_for_backward(scores_TE, f_E, denominator_T1)
+        return loss
+
+    @staticmethod
+    def spmd_typecheck(result, *, scores_TE, routing_map_TE, padding_mask_T, top_k):
+        # Every reduction needs complete token and expert dims; callers use
+        # this path only when no mesh axis shards the token stream.
+        if padding_mask_T is not None:
+            spmd.rules.ignore(padding_mask_T)
+        spmd.rules.einsum("__,__->", scores_TE, routing_map_TE, out=result)
+
+    @staticmethod
+    def backward(ctx, grad_loss: torch.Tensor):  # pyrefly: ignore[bad-override]
+        scores_TE, f_E, denominator_T1 = ctx.saved_tensors
+        grad_scores_TE = _microbatch_load_balance_loss_backward(
+            grad_loss, scores_TE, f_E, denominator_T1, ctx.top_k
+        )
+        return grad_scores_TE, None, None, None
 
 
 class MicrobatchWiseLoadBalanceLoss(AuxLoss):
@@ -925,13 +1133,20 @@ class MicrobatchWiseLoadBalanceLoss(AuxLoss):
 
     @dataclass(kw_only=True, slots=True)
     class Config(AuxLoss.Config):
-        """Same fields as ``AuxLoss.Config``; this loss adds no knobs.
+        top_k: int | None = None
+        """None counts the router's dispatch map. A positive value counts each
+        valid token's ``top_k`` largest normalized scores instead (Eq. 18 with
+        unbiased affinities: no expert bias, no group limit, independent of
+        forced or balanced dispatch), with scores normalized by
+        ``sum + 1e-20`` as in NVIDIA's MLPerf DeepSeek-V3 reference."""
 
-        A distinct Config is required even without new fields: ``Config.build()``
-        constructs the class that owns the config (``__init_subclass__`` sets
-        ``_owner``), so a router configured with ``AuxLoss.Config`` would
-        build a plain ``AuxLoss``, which has no ``forward``.
-        """
+        def __post_init__(self):
+            if self.top_k is not None and self.top_k <= 0:
+                raise ValueError(f"top_k must be positive, got {self.top_k}")
+
+    def __init__(self, config: Config):
+        super().__init__(config)
+        self.top_k = config.top_k
 
     def forward(
         self,
@@ -959,6 +1174,14 @@ class MicrobatchWiseLoadBalanceLoss(AuxLoss):
         # independent token stream, so DP must not be reduced; only the
         # global axes that shard the stream (CP, TP under EP) are.
         with spmd_local_context("dp"):
+            if spmd_mesh_size("cp") == 1 and spmd_mesh_size("tp") == 1:
+                # No axis shards the token stream, so local statistics are
+                # global: the whole objective and its backward run as two
+                # compiled regions with only [E] and [T, 1] tensors saved.
+                loss = _MicrobatchLoadBalanceLoss.apply(
+                    scores_TE, routing_map_TE, padding_mask_T, self.top_k
+                )
+                return self.inject(loss, carrier=carrier, denominator=denominator)
             E = scores_TE.size(-1)
             # Eq. 18: per-expert routing frequency counts_i over the forward's
             # tokens, then f_i = E * counts_i / sum_j counts_j (so
@@ -971,13 +1194,14 @@ class MicrobatchWiseLoadBalanceLoss(AuxLoss):
                 scores_TE,
                 routing_map_TE,
                 padding_mask_T,
+                self.top_k,
             )
             counts_E = self._reduce_token_partials(local_counts_E)
             f_E = F.normalize(counts_E, p=1, dim=0) * E
 
-            # Eq. 19: p_i = (1/T) sum_t s'_t,i, the per-token L1-normalized
-            # scores.  F.normalize's eps clamp only guards an all-zero score
-            # row: the scores are non-negative, so the norm is a plain sum.
+            # Eq. 19: p_i = (1/T) sum_t s'_t,i, the per-token normalized scores
+            # (normalization per ``Config.top_k``); this reduction only combines
+            # token shards.
             p_E = self._reduce_token_partials(local_prob_sums_E)
 
             # Eq. 17: L_bal = sum_i f_i * p_i
