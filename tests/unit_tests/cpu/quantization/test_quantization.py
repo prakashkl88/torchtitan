@@ -52,6 +52,22 @@ from torchtitan.quantization.mxfp8.experts import _get_mxfp8_grouped_linear_cls
 from torchtitan.quantization.nvfp4.experts import _get_nvfp4_grouped_linear_cls
 from torchtitan.quantization.utils import get_quantized_linear, has_quantization
 
+try:
+    from torchao.prototype.moe_training.kernels.mxfp8 import cute_utils
+except ImportError:
+    cute_utils = None
+
+
+@pytest.fixture(autouse=True)
+def _cutedsl_runtime_installed(monkeypatch):
+    """Report TorchAO's CuTeDSL runtime as installed.
+
+    Like the ``has_cuda_capability`` patches below, this lets CPU tests build
+    MXFP8 linear configs on runners without the GPU-only runtime packages.
+    """
+    if cute_utils is not None:
+        monkeypatch.setattr(cute_utils, "_missing_cutedsl_runtime_packages", list)
+
 
 class _ScaledLinear(Linear):
     @dataclass(kw_only=True, slots=True)
@@ -714,6 +730,97 @@ def test_mxfp8_transform_replaces_a_root_linear_config(monkeypatch):
 
     assert isinstance(converted, MXFP8Linear.Config)
     assert converted.input_activation_format_for_backward == "bf16"
+
+
+def test_mxfp8_transform_reports_missing_cutedsl_runtime(monkeypatch):
+    """A missing CuTeDSL runtime fails at transform time, not on the first forward."""
+    if MXFP8Linear is None:
+        pytest.skip("torchao MXFP8Linear is unavailable")
+    monkeypatch.setattr(quantization_transform, "has_cuda_capability", lambda *_: True)
+    monkeypatch.setattr(
+        cute_utils, "_missing_cutedsl_runtime_packages", lambda: ["apache-tvm-ffi"]
+    )
+
+    with pytest.raises(ImportError, match="pip install apache-tvm-ffi"):
+        MXFP8LinearTransform().transform(
+            Linear.Config(in_features=128, out_features=128)
+        )
+
+
+@pytest.mark.parametrize(
+    "shape, rowwise, colwise, expected_kernel",
+    [
+        ((256, 128), True, True, "fused"),
+        ((256, 128), True, False, "1x32"),
+        ((256, 128), False, True, "32x1"),
+        ((64, 128), True, True, "cuda"),
+        ((128, 576), False, True, "cuda"),
+    ],
+)
+def test_mxfp8_activation_cast_selects_kernel_by_operand_shape(
+    monkeypatch, shape, rowwise, colwise, expected_kernel
+):
+    """Only operands with both axes 128-aligned use CuTeDSL, and every path
+    returns the same layouts: column-major columnwise qdata and 1D scales."""
+    if MXFP8Linear is None:
+        pytest.skip("torchao MXFP8Linear is unavailable")
+    import torchtitan.quantization.mxfp8.tensor as mxfp8_tensor
+
+    num_rows, num_cols = shape
+    calls = []
+
+    def qdata(rows, cols):
+        return torch.empty(rows, cols, dtype=torch.float8_e4m3fn)
+
+    def scales(rows, cols):
+        return torch.empty(rows, cols // 32, dtype=torch.float8_e8m0fnu)
+
+    def fused(x, *, scaling_mode):
+        calls.append(("fused", scaling_mode))
+        return (
+            qdata(num_rows, num_cols),
+            scales(num_rows, num_cols),
+            qdata(num_cols, num_rows),
+            scales(num_cols, num_rows),
+        )
+
+    def rowwise_cast(x, *, scaling_mode):
+        calls.append(("1x32", scaling_mode))
+        return qdata(num_rows, num_cols), scales(num_rows, num_cols)
+
+    def colwise_cast(x, *, scaling_mode):
+        calls.append(("32x1", scaling_mode))
+        return qdata(num_cols, num_rows).t(), scales(num_cols, num_rows).flatten()
+
+    def cuda_cast(x, *, rowwise, colwise, scaling_mode):
+        calls.append(("cuda", scaling_mode))
+        empty = torch.empty(0, dtype=torch.float8_e4m3fn)
+        empty_scale = torch.empty(0, dtype=torch.float8_e8m0fnu)
+        return (
+            qdata(num_rows, num_cols) if rowwise else empty,
+            qdata(num_cols, num_rows).t() if colwise else empty,
+            scales(num_rows, num_cols) if rowwise else empty_scale,
+            scales(num_cols, num_rows).t() if colwise else empty_scale,
+        )
+
+    monkeypatch.setattr(mxfp8_tensor, "mxfp8_quantize_2d_1x32_32x1_cutedsl", fused)
+    monkeypatch.setattr(mxfp8_tensor, "mxfp8_quantize_2d_1x32_cutedsl", rowwise_cast)
+    monkeypatch.setattr(mxfp8_tensor, "mxfp8_quantize_2d_32x1_cutedsl", colwise_cast)
+    monkeypatch.setattr(mxfp8_tensor, "mxfp8_quantize_cuda", cuda_cast)
+    monkeypatch.setattr(mxfp8_tensor, "triton_mx_block_rearrange", torch.clone)
+
+    row_MK, col_MK, row_scale, col_scale = mxfp8_tensor._quantize_activation(
+        torch.empty(shape, dtype=torch.bfloat16), rowwise=rowwise, colwise=colwise
+    )
+
+    assert calls == [(expected_kernel, "rceil")]
+    assert row_MK.shape == (shape if rowwise else (0,))
+    if colwise:
+        assert col_MK.shape == shape and col_MK.stride() == (1, num_rows)
+    else:
+        assert col_MK.numel() == 0
+    assert row_scale.shape == ((num_rows * num_cols // 32,) if rowwise else (0,))
+    assert col_scale.shape == ((num_rows * num_cols // 32,) if colwise else (0,))
 
 
 def test_mxfp8_transform_rejects_unaligned_fused_qkv_head_dim(monkeypatch):

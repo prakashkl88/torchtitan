@@ -4,7 +4,13 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""MXFP8 specialization of the generic FSDP unsharded-tensor lifecycle."""
+"""MXFP8 activation casts and FSDP-managed weight quantization.
+
+Tensor shape suffixes:
+    M: flattened token rows
+    N: output features
+    K: input features
+"""
 
 from __future__ import annotations
 
@@ -12,7 +18,14 @@ from dataclasses import dataclass
 
 import torch
 
+from torchao.prototype.moe_training.kernels.mxfp8.quant import (
+    mxfp8_quantize_2d_1x32_32x1_cutedsl,
+    mxfp8_quantize_2d_1x32_cutedsl,
+    mxfp8_quantize_2d_32x1_cutedsl,
+)
 from torchao.prototype.mx_formats.kernels import (
+    mxfp8_quantize_cuda,
+    triton_mx_block_rearrange,
     triton_to_mxfp8_32x32_swizzle_dim0_qdata_dim01_scale,
 )
 
@@ -28,6 +41,64 @@ __all__: list[str] = []
 # group along both axes at once, which is what makes it transpose-
 # invariant and lets FPROP and DGRAD share one qdata allocation.
 _MXFP8_BLOCK_SIZE = 32
+# E8M0 scale rounding shared by both GEMM operands. The 32x32 weight cast
+# hardcodes RCEIL, so activation and gradient casts pin the same mode instead
+# of relying on TorchAO's current default.
+_MXFP8_SCALING_MODE = "rceil"
+# The CuTeDSL casts write blocked scales directly but need both matrix axes to
+# be multiples of the 128-row scale tile.
+_CUTEDSL_ALIGNMENT = 128
+
+
+def _quantize_activation(
+    x_MK: torch.Tensor, *, rowwise: bool, colwise: bool
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize an activation or output gradient into MXFP8 GEMM operands.
+
+    Matrices whose axes are both multiples of 128 use TorchAO's CuTeDSL casts,
+    which write blocked scales directly; when both operands are requested, one
+    fused kernel reads the input once. Other shapes, e.g. a 64-row microbatch
+    or DeepSeek-V3's 576-wide KV-A output gradient, use the CUDA cast plus a
+    separate scale rearrangement, which pads only the scales to 128 rows. The
+    choice is per operand, so one linear's forward and backward can differ.
+
+    Args:
+        x_MK: Contiguous 2D BF16 matrix whose row count is a multiple of 32.
+        rowwise: Produce the rowwise FPROP/DGRAD operand.
+        colwise: Produce the columnwise WGRAD operand.
+
+    Returns:
+        Rowwise qdata ``(M, K)`` row-major, columnwise qdata ``(M, K)``
+        column-major, and their 1D blocked E8M0 scales. Unrequested outputs
+        are empty tensors.
+    """
+    if any(size % _CUTEDSL_ALIGNMENT for size in x_MK.shape):
+        row_MK, col_MK, row_scale, col_scale = mxfp8_quantize_cuda(
+            x_MK, rowwise=rowwise, colwise=colwise, scaling_mode=_MXFP8_SCALING_MODE
+        )
+        if rowwise:
+            row_scale = triton_mx_block_rearrange(row_scale)
+        if colwise:
+            col_scale = triton_mx_block_rearrange(col_scale)
+        return row_MK, col_MK, row_scale.flatten(), col_scale.flatten()
+    if rowwise and colwise:
+        row_MK, row_scale, col_KM, col_scale = mxfp8_quantize_2d_1x32_32x1_cutedsl(
+            x_MK, scaling_mode=_MXFP8_SCALING_MODE
+        )
+        # The fused kernel stores the columnwise operand row-major as (K, M);
+        # its transpose is the column-major (M, K) layout the other casts return.
+        return row_MK, col_KM.t(), row_scale.flatten(), col_scale.flatten()
+    empty_qdata = x_MK.new_empty(0, dtype=torch.float8_e4m3fn)
+    empty_scale = x_MK.new_empty(0, dtype=torch.float8_e8m0fnu)
+    if rowwise:
+        row_MK, row_scale = mxfp8_quantize_2d_1x32_cutedsl(
+            x_MK, scaling_mode=_MXFP8_SCALING_MODE
+        )
+        return row_MK, empty_qdata, row_scale.flatten(), empty_scale
+    col_MK, col_scale = mxfp8_quantize_2d_32x1_cutedsl(
+        x_MK, scaling_mode=_MXFP8_SCALING_MODE
+    )
+    return empty_qdata, col_MK, empty_scale, col_scale.flatten()
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +124,7 @@ class _MXFP8LinearOperands:
 
 def _quantize_mxfp8_weight(weight_NK: torch.Tensor) -> _MXFP8LinearOperands:
     """Quantize a BF16 weight using fixed square 32x32 scale tiles."""
+    assert _MXFP8_SCALING_MODE == "rceil", "The 32x32 weight cast is RCEIL-only"
     if weight_NK.ndim != 2:
         raise ValueError(
             "MXFP8 32x32 weight quantization requires a 2D weight, "
